@@ -3,6 +3,7 @@ package ru.tverbus.arrivals;
 import android.Manifest;
 
 import android.app.Activity;
+import android.app.DownloadManager;
 import android.app.Dialog;
 import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
@@ -148,6 +149,8 @@ public final class MainActivity extends Activity {
     private SharedPreferences preferences;
     private Palette colors;
     private boolean darkTheme;
+    private boolean themeRecreating;
+    private final Runnable themeCheck = this::refreshTheme;
     private String mapPageUrl;
     private String savedMapCamera;
     private boolean restoringMapCamera;
@@ -172,6 +175,11 @@ public final class MainActivity extends Activity {
     private ScrollView board;
     private WebView map;
     private TextView mapStatus;
+    private Button citySearchButton;
+    private Button clearCitySearch;
+    private String citySearchRoute;
+    private JSONArray citySearchStops;
+    private int citySearchRequest;
     private TextView vehicleStatus;
     private Button mapRetry;
     private Button locationButton;
@@ -216,9 +224,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         preferences = getSharedPreferences("tver_bus", MODE_PRIVATE);
-        boolean systemDark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-                == Configuration.UI_MODE_NIGHT_YES;
-        darkTheme = preferences.getBoolean("dark_theme", systemDark);
+        darkTheme = shouldUseDarkTheme(themeMode());
         colors = darkTheme ? DARK : LIGHT;
         mapPageUrl = MAP_URL + (darkTheme ? "?theme=dark" : "");
         if (darkTheme) setTheme(R.style.AppThemeDark);
@@ -270,8 +276,10 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
-        checkRelease(false);
         active = true;
+        refreshTheme();
+        if (themeRecreating) return;
+        main.post(checkForUpdates);
         main.post(ticker);
         if (hasArrivalScreen()) refresh(null);
         if (!showBoard) {
@@ -286,6 +294,8 @@ public final class MainActivity extends Activity {
         stopLocating();
         main.removeCallbacks(refreshLater);
         main.removeCallbacks(ticker);
+        main.removeCallbacks(themeCheck);
+        main.removeCallbacks(checkForUpdates);
         super.onStop();
     }
 
@@ -320,6 +330,12 @@ public final class MainActivity extends Activity {
         Button layers = button("Настройки");
         layers.setContentDescription("Открыть настройки");
         titleBar.addView(layers, new LinearLayout.LayoutParams(-2, -2));
+        citySearchButton = button("Поиск");
+        citySearchButton.setEnabled(false);
+        citySearchButton.setOnClickListener(view -> searchCityRoute());
+        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(-2, -2);
+        searchParams.setMarginStart(dp(4));
+        titleBar.addView(citySearchButton, searchParams);
         titleBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
         showFavoriteRoutes = new CheckBox(this);
         showFavoriteRoutes.setText("Избранные\nмаршруты");
@@ -342,28 +358,13 @@ public final class MainActivity extends Activity {
             }
         });
         titleBar.addView(favoritesButton(), new LinearLayout.LayoutParams(dp(48), dp(48)));
-        Button theme = button(darkTheme ? "Светлая тема" : "Тёмная тема");
-        theme.setOnClickListener(view -> {
-            theme.setEnabled(false);
-            preferences.edit().putBoolean("dark_theme", !darkTheme).apply();
-            if (mapReady) {
-                map.evaluateJavascript("readMapCamera()", camera -> {
-                    if (isDestroyed() || isFinishing()) return;
-                    savedMapCamera = camera;
-                    recreate();
-                });
-            } else {
-                recreate();
-            }
-        });
+        Button theme = button(themeButtonLabel());
+        theme.setOnClickListener(view -> chooseTheme(theme));
         LinearLayout vehicleControls = column();
         vehicleControls.setVisibility(View.GONE);
         add(heading, vehicleControls, 0);
         addVehicleControls(vehicleControls);
         add(vehicleControls, theme, 4);
-        Button updates = button("Репозиторий обновлений");
-        updates.setOnClickListener(view -> configureReleaseRepository());
-        add(vehicleControls, updates, 4);
         CheckBox approaching = new CheckBox(this);
         approaching.setText("Выделять автобусы к остановке");
         approaching.setTextColor(colors.ink());
@@ -380,6 +381,18 @@ public final class MainActivity extends Activity {
         });
         mapStatus = text("Загружаем остановки…", 13, colors.muted(), false);
         add(heading, mapStatus, 3);
+        clearCitySearch = button("");
+        clearCitySearch.setVisibility(View.GONE);
+        clearCitySearch.setOnClickListener(view -> {
+            citySearchRequest++;
+            citySearchRoute = null;
+            citySearchStops = null;
+            citySearchButton.setEnabled(true);
+            citySearchButton.setText("Поиск");
+            clearCitySearch.setVisibility(View.GONE);
+            publishCitySearch(false);
+        });
+        add(heading, clearCitySearch, 3);
         mapRetry = button("Повторить загрузку");
         mapRetry.setVisibility(View.GONE);
         mapRetry.setOnClickListener(view -> loadStops(false));
@@ -440,6 +453,7 @@ public final class MainActivity extends Activity {
                     fitFavoritesOnLoad |= !keepCamera && showFavoriteRoutes.isChecked() && cameraRevision == 0;
                     locationButton.setEnabled(locationListener == null);
                     publishStops();
+                    publishCitySearch(citySearchStops != null);
                     if (stops.isEmpty()) publishRouteLine();
                     loadFavoriteLines();
                     refreshVehicleLayers();
@@ -948,54 +962,215 @@ public final class MainActivity extends Activity {
         cards.put(source, new SourceCard(status, arrivals, rows, toggle));
     }
 
-    private String checkedReleaseRepository;
+    private String themeMode() {
+        String fallback = preferences.contains("dark_theme")
+                ? (preferences.getBoolean("dark_theme", false) ? "dark" : "light") : "system";
+        return preferences.getString("theme_mode", fallback);
+    }
 
-    private void configureReleaseRepository() {
-        EditText input = new EditText(this);
-        input.setSingleLine(true);
-        input.setHint("владелец/репозиторий");
-        input.setText(preferences.getString("release_repo", "KOKODOBA223/TverBus"));
-        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
-                .setTitle("Публичный репозиторий GitHub").setView(input)
-                .setNegativeButton("Отмена", null).setPositiveButton("Сохранить", null).create();
-        dialog.show();
-        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            String repository = input.getText().toString().trim()
-                    .replaceFirst("^https://github\\.com/", "").replaceFirst("/$", "");
-            if (!repository.isEmpty() && !repository.matches("[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")) {
-                input.setError("Укажите владельца и имя репозитория");
-                return;
+    private boolean shouldUseDarkTheme(String mode) {
+        return switch (mode) {
+            case "light" -> false;
+            case "dark" -> true;
+            case "day_night" -> {
+                int hour = java.time.LocalTime.now().getHour();
+                yield hour < 7 || hour >= 18;
             }
-            preferences.edit().putString("release_repo", repository).apply();
-            dialog.dismiss();
-            checkRelease(true);
+            default -> (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                    == Configuration.UI_MODE_NIGHT_YES;
+        };
+    }
+
+    private static final String[] THEME_MODES = {"system", "light", "dark", "day_night"};
+    private static final String[] THEME_LABELS = {"Системная", "Светлая", "Тёмная", "День и ночь"};
+
+    private int themeIndex() {
+        return Math.max(0, java.util.Arrays.asList(THEME_MODES).indexOf(themeMode()));
+    }
+
+    private String themeButtonLabel() {
+        return "Тема · " + THEME_LABELS[themeIndex()];
+    }
+
+    private void chooseTheme(Button button) {
+        new android.app.AlertDialog.Builder(this).setTitle("Тема оформления")
+                .setSingleChoiceItems(THEME_LABELS, themeIndex(), (dialog, which) -> {
+                    preferences.edit().putString("theme_mode", THEME_MODES[which]).apply();
+                    dialog.dismiss();
+                    button.setText(themeButtonLabel());
+                    refreshTheme();
+                }).setNegativeButton("Отмена", null).show();
+    }
+
+    private void refreshTheme() {
+        main.removeCallbacks(themeCheck);
+        if (!active || themeRecreating || isFinishing() || isDestroyed()) return;
+        String mode = themeMode();
+        if (shouldUseDarkTheme(mode) != darkTheme) {
+            themeRecreating = true;
+            if (mapReady) {
+                map.evaluateJavascript("readMapCamera()", camera -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (camera != null && !camera.equals("null")) savedMapCamera = camera;
+                    recreate();
+                });
+            } else {
+                recreate();
+            }
+        } else if ("day_night".equals(mode)) {
+            main.postDelayed(themeCheck, 60_000L);
+        }
+    }
+
+    private static final long UPDATE_CHECK_INTERVAL = 30 * 60_000L;
+    private static final long UPDATE_POSTPONE_INTERVAL = 24 * 60 * 60_000L;
+    private final Runnable checkForUpdates = this::checkRelease;
+    private boolean releaseCheckRunning;
+    private android.app.AlertDialog updateDialog;
+
+    private void checkRelease() {
+        if (!active || isFinishing() || isDestroyed()) return;
+        main.removeCallbacks(checkForUpdates);
+        main.postDelayed(checkForUpdates, UPDATE_CHECK_INTERVAL);
+        if (releaseCheckRunning || updateDialog != null) return;
+        releaseCheckRunning = true;
+        workers.execute(() -> {
+            ReleaseUpdate update = null;
+            try {
+                String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+                update = ReleaseUpdate.latest(version);
+            } catch (IOException | JSONException | PackageManager.NameNotFoundException unavailable) {
+                // Retry the next time the app checks for updates.
+            }
+            ReleaseUpdate result = update;
+            main.post(() -> {
+                releaseCheckRunning = false;
+                if (result == null || !active || isFinishing() || isDestroyed()) return;
+                if (result.version().equals(preferences.getString("postponed_release", ""))
+                        && System.currentTimeMillis() < preferences.getLong("postponed_until", 0)) return;
+                if (alreadyDownloadingRelease(result)) return;
+                updateDialog = new android.app.AlertDialog.Builder(this)
+                        .setTitle("Доступна версия " + result.version())
+                        .setMessage("APK начнёт загружаться сразу. После загрузки откройте уведомление Android для установки.")
+                        .setNegativeButton("Позже", (dialog, which) -> postponeRelease(result))
+                        .setPositiveButton("Обновить", (dialog, which) -> downloadRelease(result))
+                        .create();
+                updateDialog.setOnCancelListener(dialog -> postponeRelease(result));
+                updateDialog.setOnDismissListener(dialog -> updateDialog = null);
+                updateDialog.show();
+            });
         });
     }
 
-    private void checkRelease(boolean manual) {
-        String repo = preferences.getString("release_repo", "KOKODOBA223/TverBus");
-        if (repo.isEmpty() || (!manual && repo.equals(checkedReleaseRepository))) return;
-        checkedReleaseRepository = repo;
-        workers.execute(() -> {
-            ReleaseUpdate update = null;
-            boolean failed = false;
-            try {
-                String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-                update = ReleaseUpdate.latest(repo, version);
-            } catch (Exception unavailable) {
-                failed = true;
+    private void postponeRelease(ReleaseUpdate update) {
+        preferences.edit().putString("postponed_release", update.version())
+                .putLong("postponed_until", System.currentTimeMillis() + UPDATE_POSTPONE_INTERVAL).apply();
+    }
+
+    private boolean alreadyDownloadingRelease(ReleaseUpdate update) {
+        if (!update.version().equals(preferences.getString("update_download_version", ""))) return false;
+        long id = preferences.getLong("update_download_id", -1);
+        DownloadManager manager = getSystemService(DownloadManager.class);
+        if (manager == null || id < 0) return false;
+        try (android.database.Cursor cursor = manager.query(new DownloadManager.Query().setFilterById(id))) {
+            return cursor != null && cursor.moveToFirst()
+                    && cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                    != DownloadManager.STATUS_FAILED;
+        } catch (IllegalArgumentException | SecurityException unavailable) {
+            return false;
+        }
+    }
+
+    private void downloadRelease(ReleaseUpdate update) {
+        try {
+            DownloadManager manager = getSystemService(DownloadManager.class);
+            if (manager == null) throw new IllegalStateException("DownloadManager unavailable");
+            String file = "TverBus-" + update.version() + "-" + System.currentTimeMillis() + ".apk";
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(update.url()))
+                    .setTitle("TverBus " + update.version())
+                    .setMimeType("application/vnd.android.package-archive")
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                request.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, file);
+            } else {
+                request.setDestinationInExternalFilesDir(this, android.os.Environment.DIRECTORY_DOWNLOADS, file);
             }
-            ReleaseUpdate result = update;
-            boolean error = failed;
+            long id = manager.enqueue(request);
+            preferences.edit().putString("update_download_version", update.version())
+                    .putLong("update_download_id", id).apply();
+            Toast.makeText(this, "Загрузка обновления началась", Toast.LENGTH_SHORT).show();
+        } catch (IllegalArgumentException | IllegalStateException | SecurityException unavailable) {
+            Toast.makeText(this, "Не удалось начать загрузку APK", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private boolean containsCitySearchStop(long stopId) {
+        for (int i = 0; citySearchStops != null && i < citySearchStops.length(); i++) {
+            if (citySearchStops.optLong(i) == stopId) return true;
+        }
+        return false;
+    }
+
+    private void publishCitySearch(boolean fit) {
+        if (mapReady) map.evaluateJavascript("setCitySearchStops(" + citySearchStops + "," + fit + ")", null);
+    }
+
+    private void searchCityRoute() {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("Например, 55");
+        if (citySearchRoute != null) input.setText(citySearchRoute);
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                .setTitle("Поиск автобуса по Твери").setView(input)
+                .setNegativeButton("Отмена", null).setPositiveButton("Найти", null).create();
+        dialog.show();
+        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String number = input.getText().toString().trim();
+            if (!number.matches("[0-9]{1,4}[а-яА-ЯёЁa-zA-Z]{0,3}")) {
+                input.setError("Введите номер автобуса");
+                return;
+            }
+            dialog.dismiss();
+            findCityRoute(number);
+        });
+    }
+
+    private void findCityRoute(String number) {
+        int request = ++citySearchRequest;
+        citySearchButton.setEnabled(false);
+        citySearchButton.setText("Ищем…");
+        workers.execute(() -> {
+            Set<Long> matches = null;
+            try {
+                matches = Arrivals.routeStopsInTver(number);
+            } catch (IOException | JSONException unavailable) {
+                // Keep the previous search if the provider is unavailable.
+            }
+            Set<Long> result = matches;
             main.post(() -> {
-                if (isFinishing() || isDestroyed() || !repo.equals(preferences.getString("release_repo", "KOKODOBA223/TverBus"))) return;
-                if (result != null) new android.app.AlertDialog.Builder(this)
-                        .setTitle("Доступна версия " + result.version())
-                        .setMessage("Открыть выпуск GitHub, чтобы скачать и установить APK?")
-                        .setNegativeButton("Позже", null)
-                        .setPositiveButton("Открыть выпуск", (dialog, which) -> external(Uri.parse(result.url())))
-                        .show();
-                else if (manual) Toast.makeText(this, error ? "Не удалось проверить выпуски" : "Новых версий нет", Toast.LENGTH_SHORT).show();
+                if (isDestroyed() || request != citySearchRequest) return;
+                citySearchButton.setText("Поиск");
+                citySearchButton.setEnabled(true);
+                if (result == null) {
+                    Toast.makeText(this, "Не удалось загрузить маршрут. Попробуйте ещё раз.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                JSONArray ids = new JSONArray();
+                for (long id : result) {
+                    if (stops.containsKey(id)) ids.put(id);
+                }
+                if (ids.length() == 0) {
+                    Toast.makeText(this, "Автобус № " + number + " не найден на карте Твери", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (showBoard) openMap();
+                closeRoutePanel();
+                citySearchRoute = number;
+                citySearchStops = ids;
+                clearCitySearch.setText("№ " + number + " · остановки на карте   ×");
+                clearCitySearch.setContentDescription("Сбросить поиск автобуса № " + number);
+                clearCitySearch.setVisibility(View.VISIBLE);
+                publishCitySearch(true);
             });
         });
     }
@@ -1025,6 +1200,7 @@ public final class MainActivity extends Activity {
                 }
                 for (Stop item : response) stops.put(item.id(), item);
                 mapStatus.setVisibility(View.GONE);
+                citySearchButton.setEnabled(true);
                 publishStops();
                 Stop saved = stops.get(preferences.getLong("platform", -1));
                 String number = preferences.getString("routeNumber", "");
@@ -1098,15 +1274,18 @@ public final class MainActivity extends Activity {
             main.post(() -> {
                 Stop selected = stops.get(id);
                 if (!showBoard && selected != null && !isDestroyed()) {
-                    chooseRoute(selected);
+                    chooseRoute(selected, containsCitySearchStop(selected.id()));
                 }
             });
         }
     }
 
     private void chooseRoute(Stop selected) {
+        chooseRoute(selected, false);
+    }
+
+    private void chooseRoute(Stop selected, boolean openSearchResult) {
         int request = ++selectionRequest;
-        removeRouteSearch();
         comparingRoutes = false;
         comparedRoutes.clear();
         comparisonStatus = null;
@@ -1141,7 +1320,6 @@ public final class MainActivity extends Activity {
         }
         chooser.status().setText("Загружаем маршруты…");
         chooser.status().setVisibility(View.VISIBLE);
-        if (routeSearch == null) installRouteSearch(chooser);
         chooser.rows().removeAllViews();
         chooser.scroll().scrollTo(0, 0);
 
@@ -1175,6 +1353,14 @@ public final class MainActivity extends Activity {
                 Instant now = Instant.now();
                 for (String number : numbers) volga.put(number, Arrivals.volga(choices, number, now));
                 choiceForecasts.put(Source.VOLGA, volga);
+                if (openSearchResult && !showBoard && citySearchRoute != null && containsCitySearchStop(selected.id())) {
+                    for (String number : numbers) {
+                        if (Arrivals.sameName(number, citySearchRoute)) {
+                            selectMapRoute(number);
+                            return;
+                        }
+                    }
+                }
                 showRouteChoices(chooser);
                 loadChoiceForecasts(selected, request, numbers, chooser);
             });
@@ -1227,34 +1413,6 @@ public final class MainActivity extends Activity {
     private TextView comparisonStatus;
 
     private record RouteChooser(TextView status, ScrollView scroll, LinearLayout rows) {}
-    private String routeQuery = "";
-    private EditText routeSearch;
-
-    private void installRouteSearch(RouteChooser chooser) {
-        routeSearch = new EditText(this);
-        routeSearch.setSingleLine(true);
-        routeSearch.setHint("Номер автобуса");
-        routeSearch.setTextColor(colors.ink());
-        routeSearch.setHintTextColor(colors.muted());
-        LinearLayout parent = (LinearLayout) chooser.status().getParent();
-        parent.addView(routeSearch, parent.indexOfChild(chooser.status()), new LinearLayout.LayoutParams(-1, -2));
-        routeSearch.addTextChangedListener(new android.text.TextWatcher() {
-            public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
-            public void onTextChanged(CharSequence value, int start, int before, int count) {
-                routeQuery = value.toString().trim().toLowerCase(java.util.Locale.ROOT);
-                if (choices != null && choosingStop != null) showRouteChoices(chooser);
-            }
-            public void afterTextChanged(android.text.Editable value) {}
-        });
-    }
-
-    private void removeRouteSearch() {
-        if (routeSearch != null) {
-            ((LinearLayout) routeSearch.getParent()).removeView(routeSearch);
-            routeSearch = null;
-        }
-        routeQuery = "";
-    }
     private record RouteChoice(String number, String direction, Map<Source, Time> times, Instant nearest) {}
 
     private void showRouteChoices(RouteChooser chooser) {
@@ -1296,11 +1454,7 @@ public final class MainActivity extends Activity {
             });
             add(chooser.rows(), compare, 2);
         }
-        if (!routeQuery.isEmpty() && sorted.stream().noneMatch(item -> item.number().toLowerCase(java.util.Locale.ROOT).contains(routeQuery))) {
-            add(chooser.rows(), text("Маршрут не найден на этой остановке", 14, colors.muted(), false), 6);
-        }
         for (RouteChoice item : sorted) {
-            if (!item.number().toLowerCase(java.util.Locale.ROOT).contains(routeQuery)) continue;
             boolean current = stop != null && stop.id() == choosingStop.id() && item.number().equals(route);
             TextView eta = etaView();
             eta.setText(etaText(item.times(), now));
@@ -1751,7 +1905,6 @@ public final class MainActivity extends Activity {
     }
 
     private void closeRoutePanel() {
-        removeRouteSearch();
         Sheet sheet = boardRouteSheet;
         boardRouteSheet = null;
         boardRouteChooser = null;

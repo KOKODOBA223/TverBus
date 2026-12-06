@@ -1,20 +1,27 @@
 package ru.tverbus.arrivals;
 
 import org.json.JSONArray;
+import org.json.JSONException;
+
+import java.io.IOException;
 import org.json.JSONObject;
 
 record ReleaseUpdate(String version, String url) {
-    static ReleaseUpdate latest(String repo, String installed) throws Exception {
-        if (!repo.matches("[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")) return null;
+    private static final String REPOSITORY = "KOKODOBA223/TverBus";
+
+    static ReleaseUpdate latest(String installed) throws IOException, JSONException {
         JSONObject release = new JSONObject(Arrivals.readPage(
-                "https://api.github.com/repos/" + repo + "/releases/latest").body());
+                "https://api.github.com/repos/" + REPOSITORY + "/releases/latest").body());
         String tag = release.optString("tag_name");
         if (!newer(tag, installed) || release.optBoolean("draft") || release.optBoolean("prerelease")) return null;
         JSONArray assets = release.optJSONArray("assets");
         for (int i = 0; assets != null && i < assets.length(); i++) {
             JSONObject asset = assets.getJSONObject(i);
-            if ("uploaded".equals(asset.optString("state")) && asset.optString("name").endsWith(".apk")) {
-                return new ReleaseUpdate(tag, "https://github.com/" + repo + "/releases/tag/" + tag);
+            String download = asset.optString("browser_download_url");
+            String prefix = "https://github.com/" + REPOSITORY + "/releases/download/" + tag + "/";
+            if ("uploaded".equals(asset.optString("state")) && asset.optString("name").endsWith(".apk")
+                    && download.startsWith(prefix) && download.endsWith(".apk")) {
+                return new ReleaseUpdate(tag, download);
             }
         }
         return null;

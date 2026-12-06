@@ -75,6 +75,26 @@ final class Arrivals {
         return parseVolgaRoutes(new JSONArray(read(VOLGA + "/stations/" + stop.id() + "/routes")));
     }
 
+    static Set<Long> routeStopsInTver(String number) throws IOException, JSONException {
+        Set<Long> result = new LinkedHashSet<>();
+        JSONArray catalog = new JSONArray(read(VOLGA + "/routes?location_id=1"));
+        for (int i = 0; i < catalog.length(); i++) {
+            JSONObject route = catalog.optJSONObject(i);
+            if (route == null || route.optInt("location_id") != 1 || route.optInt("vehicle_type_id") != 2
+                    || !sameName(number, route.optString("name"))) continue;
+            long id = route.optLong("route_id", -1);
+            if (id <= 0) continue;
+            JSONArray stations = new JSONObject(read(VOLGA + "/routes/" + id)).optJSONArray("stations");
+            for (int j = 0; stations != null && j < stations.length(); j++) {
+                JSONObject station = stations.optJSONObject(j);
+                if (station != null && station.optLong("station_id", -1) > 0) {
+                    result.add(station.optLong("station_id"));
+                }
+            }
+        }
+        return result;
+    }
+
     static Route volgaRoute(long routeId) throws IOException, JSONException {
         List<Route> routes = parseVolgaRoutes(new JSONArray()
                 .put(new JSONObject(read(VOLGA + "/routes/" + routeId))));

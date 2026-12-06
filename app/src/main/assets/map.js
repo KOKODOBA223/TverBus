@@ -199,6 +199,20 @@ window.setVehicleRoute = function (row) {
     drawBusPreview();
 };
 
+let citySearchStops;
+window.setCitySearchStops = function(ids, fit) {
+    citySearchStops = Array.isArray(ids) ? new Set(ids) : undefined;
+    drawBusPreview();
+    if (fit && citySearchStops) {
+        const points = [];
+        for (const id of citySearchStops) {
+            const marker = stopMarkers.get(id);
+            if (marker) points.push(marker.getLatLng());
+        }
+        if (points.length) map.fitBounds(points, {maxZoom: 16, padding: [28, 28]});
+    }
+};
+
 function filterStops(points) {
     let visible;
     if (Array.isArray(points)) {
@@ -217,8 +231,8 @@ function filterStops(points) {
             if (nearest) visible.add(nearest);
         }
     }
-    for (const marker of stopMarkers.values()) {
-        const show = !visible || visible.has(marker);
+    for (const [id, marker] of stopMarkers) {
+        const show = visible ? visible.has(marker) : !citySearchStops || citySearchStops.has(id);
         if (show && !stops.hasLayer(marker)) stops.addLayer(marker);
         if (!show && stops.hasLayer(marker)) stops.removeLayer(marker);
     }
