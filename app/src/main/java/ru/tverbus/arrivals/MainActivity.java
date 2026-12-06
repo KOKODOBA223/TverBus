@@ -53,6 +53,15 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.google.android.gms.common.ConnectionResult;
+import com.google.android.gms.common.GoogleApiAvailability;
+import com.google.android.gms.location.FusedLocationProviderClient;
+import com.google.android.gms.location.LocationCallback;
+import com.google.android.gms.location.LocationRequest;
+import com.google.android.gms.location.LocationResult;
+import com.google.android.gms.location.LocationServices;
+import com.google.android.gms.location.Priority;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -234,6 +243,8 @@ public final class MainActivity extends Activity {
     private WalkComparison walkComparison;
     private LocationManager locationManager;
     private LocationListener locationListener;
+    private FusedLocationProviderClient playLocationClient;
+    private LocationCallback playLocationCallback;
     private Location bestLocation;
     private long locationSearchStartedNs;
     private long preferGpsUntilMs;
@@ -2395,14 +2406,6 @@ public final class MainActivity extends Activity {
         locationSearchStartedNs = SystemClock.elapsedRealtimeNanos();
         List<String> enabledProviders = locationProviders(true);
         List<String> providers = forWalk ? enabledProviders : locationProviders(false);
-        if (providers.isEmpty()) {
-            if (!forWalk) refreshLocationStatus(true);
-            if (announceFailure) {
-                if (!locationEnabled(locationManager)) showLocationSettings();
-                else Toast.makeText(this, "Не удалось получить доступ к источнику геопозиции.", Toast.LENGTH_LONG).show();
-            }
-            return;
-        }
         for (String provider : enabledProviders) {
             try {
                 keepBetterLocation(locationManager.getLastKnownLocation(provider));
@@ -2412,17 +2415,12 @@ public final class MainActivity extends Activity {
         }
         locationListener = new LocationListener() {
             @Override public void onLocationChanged(Location fix) {
-                if (locationListener != this) return;
-                Location previous = bestLocation;
-                if (!forWalk && previous != null && fix != null
-                        && fix.getElapsedRealtimeNanos() < previous.getElapsedRealtimeNanos()) return;
-                keepBetterLocation(fix);
-                if (!forWalk && previous != bestLocation) publishMapLocation(bestLocation);
-                acceptLocationIfReady();
+                if (locationListener == this) receiveLocation(fix, forWalk);
             }
             @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
             @Override public void onProviderEnabled(String provider) {
                 if (locationListener == this && !forWalk) {
+                    startPlayLocation(false);
                     refreshLocationStatus(false);
                     if (!usableLocation(bestLocation)) {
                         main.removeCallbacks(mapLocationExpiry);
@@ -2453,12 +2451,15 @@ public final class MainActivity extends Activity {
                 // The remaining providers can still return a fix.
             }
         }
-        if (!registered) {
-            if (announceFailure && forWalk) finishLocationSearch();
+        boolean playRegistered = startPlayLocation(forWalk);
+        if (!registered && !playRegistered) {
+            if (announceFailure && !locationEnabled(locationManager)) {
+                stopLocating();
+                showLocationSettings();
+            } else if (announceFailure) finishLocationSearch();
             else {
                 stopLocating();
-                if (!forWalk) refreshLocationStatus(true);
-                if (announceFailure && !locationEnabled(locationManager)) showLocationSettings();
+                refreshLocationStatus(true);
             }
             return;
         }
@@ -2472,6 +2473,53 @@ public final class MainActivity extends Activity {
         } else if (locationEnabled(locationManager)) {
             main.postDelayed(mapLocationExpiry, MAP_LOCATION_FIRST_FIX_MS);
         }
+    }
+
+    private boolean startPlayLocation(boolean forWalk) {
+        if (playLocationCallback != null) return true;
+        if (!locationEnabled(locationManager) || GoogleApiAvailability.getInstance()
+                .isGooglePlayServicesAvailable(this) != ConnectionResult.SUCCESS) return false;
+
+        FusedLocationProviderClient client = LocationServices.getFusedLocationProviderClient(this);
+        long interval = forWalk ? 1_000 : MAP_LOCATION_INTERVAL_MS;
+        int priority = preciseLocationAllowed ? Priority.PRIORITY_HIGH_ACCURACY
+                : Priority.PRIORITY_BALANCED_POWER_ACCURACY;
+        LocationRequest request = new LocationRequest.Builder(priority, interval)
+                .setMinUpdateIntervalMillis(interval)
+                .setMaxUpdateAgeMillis(LOCATION_CACHE_AGE_NS / 1_000_000L)
+                .setWaitForAccurateLocation(false)
+                .build();
+        LocationCallback callback = new LocationCallback() {
+            @Override public void onLocationResult(LocationResult result) {
+                if (playLocationCallback == this) receiveLocation(result.getLastLocation(), forWalk);
+            }
+        };
+        try {
+            playLocationClient = client;
+            playLocationCallback = callback;
+            client.requestLocationUpdates(request, callback, Looper.getMainLooper()).addOnCompleteListener(task -> {
+                if (playLocationCallback != callback) {
+                    if (task.isSuccessful()) client.removeLocationUpdates(callback);
+                } else if (!task.isSuccessful()) {
+                    playLocationClient = null;
+                    playLocationCallback = null;
+                }
+            });
+            return true;
+        } catch (SecurityException unavailable) {
+            playLocationClient = null;
+            playLocationCallback = null;
+            return false;
+        }
+    }
+
+    private void receiveLocation(Location fix, boolean forWalk) {
+        Location previous = bestLocation;
+        if (!forWalk && previous != null && fix != null
+                && fix.getElapsedRealtimeNanos() < previous.getElapsedRealtimeNanos()) return;
+        keepBetterLocation(fix);
+        if (!forWalk && previous != bestLocation) publishMapLocation(bestLocation);
+        acceptLocationIfReady();
     }
 
     private static long locationAge(Location fix) {
@@ -2505,7 +2553,7 @@ public final class MainActivity extends Activity {
                 || !usableLocation(bestLocation)) return;
         if (locationAge(bestLocation) > LOCATION_EARLY_FIX_AGE_NS) return;
         if (showBoard && bestLocation.getAccuracy() > GOOD_LOCATION_ERROR_METERS) return;
-        if (SystemClock.uptimeMillis() < preferGpsUntilMs
+        if (SystemClock.uptimeMillis() < preferGpsUntilMs && bestLocation.getAccuracy() > GOOD_LOCATION_ERROR_METERS
                 && !LocationManager.GPS_PROVIDER.equals(bestLocation.getProvider())) return;
         showLocation(bestLocation);
     }
@@ -2577,6 +2625,13 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(locationGpsWait);
         bestLocation = null;
         preferGpsUntilMs = 0;
+        if (playLocationCallback != null) {
+            LocationCallback callback = playLocationCallback;
+            FusedLocationProviderClient client = playLocationClient;
+            playLocationCallback = null;
+            playLocationClient = null;
+            client.removeLocationUpdates(callback);
+        }
         if (locationListener != null) {
             LocationListener listener = locationListener;
             locationListener = null;
