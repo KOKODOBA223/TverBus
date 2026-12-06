@@ -23,6 +23,7 @@ import android.location.LocationManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -55,12 +56,15 @@ import android.widget.Toast;
 
 import com.google.android.gms.common.ConnectionResult;
 import com.google.android.gms.common.GoogleApiAvailability;
+import com.google.android.gms.location.CurrentLocationRequest;
 import com.google.android.gms.location.FusedLocationProviderClient;
+import com.google.android.gms.location.LastLocationRequest;
 import com.google.android.gms.location.LocationCallback;
 import com.google.android.gms.location.LocationRequest;
 import com.google.android.gms.location.LocationResult;
 import com.google.android.gms.location.LocationServices;
 import com.google.android.gms.location.Priority;
+import com.google.android.gms.tasks.CancellationTokenSource;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -115,7 +119,8 @@ public final class MainActivity extends Activity {
     private static final int NOTIFICATION_PERMISSION_REQUEST = 42;
     private static final long LOCATION_TIMEOUT_MS = 24_000;
     private static final long MAP_LOCATION_INTERVAL_MS = 3_000;
-    private static final long MAP_LOCATION_FIRST_FIX_MS = 12_000;
+    private static final long MAP_LOCATION_FIRST_FIX_MS = 24_000;
+    private static final long MAP_LAST_LOCATION_NS = 60_000_000_000L;
     private static final long MAP_LOCATION_EXPIRY_MS = 30_000;
     private static final long LOCATION_GPS_WAIT_MS = 5_000;
     private static final long LOCATION_CACHE_AGE_NS = 4_000_000_000L;
@@ -155,10 +160,8 @@ public final class MainActivity extends Activity {
     private final Runnable refreshVehiclesLater = this::refreshVehicleLayers;
     private final Runnable locationTimeout = this::finishLocationSearch;
     private final Runnable locationGpsWait = this::acceptLocationIfReady;
-    private final Runnable mapLocationExpiry = () -> {
-        clearMapLocation();
-        refreshLocationStatus(true);
-    };
+    private final Runnable mapLocationExpiry = this::expireMapLocation;
+    private final Runnable currentLocationTimeout = this::cancelCurrentMapLocation;
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
             render();
@@ -245,6 +248,9 @@ public final class MainActivity extends Activity {
     private LocationListener locationListener;
     private FusedLocationProviderClient playLocationClient;
     private LocationCallback playLocationCallback;
+    private final List<CancellationSignal> currentLocationSignals = new ArrayList<>();
+    private CancellationTokenSource currentPlayLocation;
+    private Location lastMapLocation;
     private Location bestLocation;
     private long locationSearchStartedNs;
     private long preferGpsUntilMs;
@@ -506,6 +512,7 @@ public final class MainActivity extends Activity {
                     locationButton.setEnabled(!centerLocationPending);
                     publishStops();
                     if (!showBoard && usableLocation(bestLocation)) publishMapLocation(bestLocation);
+                    else if (!showBoard && usableLastMapLocation(lastMapLocation)) publishMapLocation(lastMapLocation);
                     startMapLocation();
                     acceptLocationIfReady();
                     publishCitySearch(citySearchStops != null);
@@ -2355,7 +2362,9 @@ public final class MainActivity extends Activity {
         if (showBoard || isDestroyed()) return;
         if (locationListener != null && !usableLocation(bestLocation)
                 && SystemClock.elapsedRealtimeNanos() - locationSearchStartedNs > MAP_LOCATION_FIRST_FIX_MS * 1_000_000L) {
+            Location previous = lastMapLocation;
             stopLocating();
+            rememberMapLocation(previous);
         }
         if (locationListener == null) startLocationUpdates(false, true);
         if (locationListener == null) return;
@@ -2366,6 +2375,11 @@ public final class MainActivity extends Activity {
         }
         if (mapReady && usableLocation(bestLocation)) {
             showLocation(bestLocation);
+            return;
+        }
+        requestCurrentMapLocation();
+        if (mapReady && usableLastMapLocation(lastMapLocation)) {
+            showLocation(lastMapLocation);
             return;
         }
         centerLocationPending = true;
@@ -2408,7 +2422,9 @@ public final class MainActivity extends Activity {
         List<String> providers = forWalk ? enabledProviders : locationProviders(false);
         for (String provider : enabledProviders) {
             try {
-                keepBetterLocation(locationManager.getLastKnownLocation(provider));
+                Location cached = locationManager.getLastKnownLocation(provider);
+                if (!forWalk) rememberMapLocation(cached);
+                keepBetterLocation(cached);
             } catch (SecurityException | IllegalArgumentException unavailable) {
                 // A provider can disappear or lose permission while the map is open.
             }
@@ -2431,6 +2447,8 @@ public final class MainActivity extends Activity {
             @Override public void onProviderDisabled(String provider) {
                 if (locationListener == this && !forWalk && !locationEnabled(locationManager)) {
                     bestLocation = null;
+                    lastMapLocation = null;
+                    cancelCurrentMapLocation();
                     clearMapLocation();
                     resetMapCenterRequest();
                     refreshLocationStatus(false);
@@ -2471,8 +2489,74 @@ public final class MainActivity extends Activity {
         } else if (usableLocation(bestLocation)) {
             publishMapLocation(bestLocation);
         } else if (locationEnabled(locationManager)) {
+            requestCurrentMapLocation();
             main.postDelayed(mapLocationExpiry, MAP_LOCATION_FIRST_FIX_MS);
         }
+    }
+
+    private void requestCurrentMapLocation() {
+        if (!active || showBoard || locationListener == null || !locationEnabled(locationManager)
+                || !currentLocationSignals.isEmpty() || currentPlayLocation != null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            for (String provider : locationProviders(true)) {
+                CancellationSignal signal = new CancellationSignal();
+                try {
+                    locationManager.getCurrentLocation(provider, signal, getMainExecutor(), fix -> {
+                        if (currentLocationSignals.remove(signal)) receiveLocation(fix, false);
+                    });
+                    currentLocationSignals.add(signal);
+                } catch (IllegalArgumentException | SecurityException unavailable) {
+                    // This provider can disappear before the request is submitted.
+                }
+            }
+        }
+        if (playLocationClient != null) {
+            CancellationTokenSource token = new CancellationTokenSource();
+            CurrentLocationRequest request = new CurrentLocationRequest.Builder()
+                    .setPriority(playLocationPriority())
+                    .setMaxUpdateAgeMillis(LOCATION_CACHE_AGE_NS / 1_000_000L)
+                    .setDurationMillis(LOCATION_TIMEOUT_MS)
+                    .build();
+            try {
+                playLocationClient.getCurrentLocation(request, token.getToken()).addOnCompleteListener(result -> {
+                    if (currentPlayLocation != token) return;
+                    currentPlayLocation = null;
+                    if (result.isSuccessful()) receiveLocation(result.getResult(), false);
+                });
+                currentPlayLocation = token;
+                LocationListener session = locationListener;
+                LastLocationRequest cached = new LastLocationRequest.Builder()
+                        .setMaxUpdateAgeMillis(MAP_LAST_LOCATION_NS / 1_000_000L).build();
+                playLocationClient.getLastLocation(cached).addOnSuccessListener(fix -> {
+                    if (locationListener != session) return;
+                    receiveLocation(fix, false);
+                    if (!usableLocation(bestLocation) && usableLastMapLocation(lastMapLocation)) {
+                        if (centerLocationPending && mapReady) showLocation(lastMapLocation);
+                        else publishMapLocation(lastMapLocation);
+                    }
+                });
+            } catch (SecurityException unavailable) {
+                // Native updates can still be available after this request fails.
+            }
+        }
+        main.removeCallbacks(currentLocationTimeout);
+        main.postDelayed(currentLocationTimeout, LOCATION_TIMEOUT_MS);
+    }
+
+    private void cancelCurrentMapLocation() {
+        main.removeCallbacks(currentLocationTimeout);
+        if (currentPlayLocation != null) {
+            CancellationTokenSource token = currentPlayLocation;
+            currentPlayLocation = null;
+            token.cancel();
+        }
+        for (CancellationSignal signal : currentLocationSignals) signal.cancel();
+        currentLocationSignals.clear();
+    }
+
+    private int playLocationPriority() {
+        return preciseLocationAllowed ? Priority.PRIORITY_HIGH_ACCURACY
+                : Priority.PRIORITY_BALANCED_POWER_ACCURACY;
     }
 
     private boolean startPlayLocation(boolean forWalk) {
@@ -2482,9 +2566,7 @@ public final class MainActivity extends Activity {
 
         FusedLocationProviderClient client = LocationServices.getFusedLocationProviderClient(this);
         long interval = forWalk ? 1_000 : MAP_LOCATION_INTERVAL_MS;
-        int priority = preciseLocationAllowed ? Priority.PRIORITY_HIGH_ACCURACY
-                : Priority.PRIORITY_BALANCED_POWER_ACCURACY;
-        LocationRequest request = new LocationRequest.Builder(priority, interval)
+        LocationRequest request = new LocationRequest.Builder(playLocationPriority(), interval)
                 .setMinUpdateIntervalMillis(interval)
                 .setMaxUpdateAgeMillis(LOCATION_CACHE_AGE_NS / 1_000_000L)
                 .setWaitForAccurateLocation(false)
@@ -2514,11 +2596,15 @@ public final class MainActivity extends Activity {
     }
 
     private void receiveLocation(Location fix, boolean forWalk) {
+        if (!forWalk) rememberMapLocation(fix);
         Location previous = bestLocation;
         if (!forWalk && previous != null && fix != null
                 && fix.getElapsedRealtimeNanos() < previous.getElapsedRealtimeNanos()) return;
         keepBetterLocation(fix);
-        if (!forWalk && previous != bestLocation) publishMapLocation(bestLocation);
+        if (!forWalk && previous != bestLocation) {
+            if (!preciseLocationAllowed || bestLocation.getAccuracy() <= 100) cancelCurrentMapLocation();
+            publishMapLocation(bestLocation);
+        }
         acceptLocationIfReady();
     }
 
@@ -2526,15 +2612,30 @@ public final class MainActivity extends Activity {
         return SystemClock.elapsedRealtimeNanos() - fix.getElapsedRealtimeNanos();
     }
 
-    private boolean usableLocation(Location fix) {
-        if (fix == null || !fix.hasAccuracy()) return false;
+    private static boolean validLocation(Location fix, float accuracyLimit, long maximumAge) {
+        if (fix == null || !fix.hasAccuracy() || fix.getElapsedRealtimeNanos() <= 0) return false;
         float accuracy = fix.getAccuracy();
         long age = locationAge(fix);
-        float accuracyLimit = showBoard ? MAX_LOCATION_ERROR_METERS : MAX_MAP_LOCATION_ERROR_METERS;
         return Float.isFinite(accuracy) && accuracy > 0 && accuracy <= accuracyLimit
-                && age >= 0 && age <= LOCATION_FALLBACK_AGE_NS
-                && (!showBoard || fix.getElapsedRealtimeNanos() >= locationSearchStartedNs - LOCATION_CACHE_AGE_NS)
+                && age >= 0 && age < maximumAge
                 && Arrivals.coordinate(fix.getLatitude(), fix.getLongitude()) != null;
+    }
+
+    private boolean usableLocation(Location fix) {
+        float accuracyLimit = showBoard ? MAX_LOCATION_ERROR_METERS : MAX_MAP_LOCATION_ERROR_METERS;
+        return validLocation(fix, accuracyLimit, LOCATION_FALLBACK_AGE_NS)
+                && (!showBoard || fix.getElapsedRealtimeNanos() >= locationSearchStartedNs - LOCATION_CACHE_AGE_NS);
+    }
+
+    private static boolean usableLastMapLocation(Location fix) {
+        return validLocation(fix, MAX_MAP_LOCATION_ERROR_METERS, MAP_LAST_LOCATION_NS);
+    }
+
+    private void rememberMapLocation(Location fix) {
+        if (usableLastMapLocation(fix) && (lastMapLocation == null
+                || fix.getElapsedRealtimeNanos() > lastMapLocation.getElapsedRealtimeNanos())) {
+            lastMapLocation = fix;
+        }
     }
 
     private void keepBetterLocation(Location fix) {
@@ -2561,6 +2662,10 @@ public final class MainActivity extends Activity {
     private void finishLocationSearch() {
         if ((showBoard || mapReady) && usableLocation(bestLocation)) {
             showLocation(bestLocation);
+            return;
+        }
+        if (!showBoard && mapReady && usableLastMapLocation(lastMapLocation)) {
+            showLocation(lastMapLocation);
             return;
         }
         if (showBoard) stopLocating();
@@ -2594,14 +2699,29 @@ public final class MainActivity extends Activity {
 
     private void publishMapLocation(Location fix) {
         if (!active || showBoard) return;
-        refreshLocationStatus(false);
+        long ageNs = locationAge(fix);
+        boolean lastKnown = ageNs >= LOCATION_FALLBACK_AGE_NS;
+        if (lastKnown) {
+            locationStatus.setText("Последняя позиция · обновить");
+            locationStatus.setVisibility(View.VISIBLE);
+        } else refreshLocationStatus(false);
         main.removeCallbacks(mapLocationExpiry);
-        main.postDelayed(mapLocationExpiry, Math.max(0, MAP_LOCATION_EXPIRY_MS - locationAge(fix) / 1_000_000L));
+        long expiresAfterMs = lastKnown ? MAP_LAST_LOCATION_NS / 1_000_000L : MAP_LOCATION_EXPIRY_MS;
+        main.postDelayed(mapLocationExpiry, Math.max(1, expiresAfterMs - ageNs / 1_000_000L));
         if (!mapReady) return;
         float accuracy = fix.getAccuracy();
         boolean approximate = !preciseLocationAllowed || accuracy > 100;
         map.evaluateJavascript("updateLocation(" + fix.getLatitude() + "," + fix.getLongitude()
-                + "," + accuracy + "," + approximate + ")", null);
+                + "," + accuracy + "," + approximate + "," + lastKnown + ")", null);
+    }
+
+    private void expireMapLocation() {
+        if (active && !showBoard && usableLastMapLocation(lastMapLocation)) {
+            publishMapLocation(lastMapLocation);
+        } else {
+            clearMapLocation();
+            refreshLocationStatus(true);
+        }
     }
 
     private void clearMapLocation() {
@@ -2622,8 +2742,10 @@ public final class MainActivity extends Activity {
     private void stopLocating() {
         resetMapCenterRequest();
         clearMapLocation();
+        cancelCurrentMapLocation();
         main.removeCallbacks(locationGpsWait);
         bestLocation = null;
+        lastMapLocation = null;
         preferGpsUntilMs = 0;
         if (playLocationCallback != null) {
             LocationCallback callback = playLocationCallback;

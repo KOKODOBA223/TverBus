@@ -33,6 +33,8 @@ map.createPane('vehicleRoute').style.zIndex = 392;
 const vehicleRoute = L.featureGroup().addTo(map);
 map.createPane('userLocation').style.zIndex = 625;
 const locationIcon = L.divIcon({className: 'user-location-dot', iconSize: [20, 20], iconAnchor: [10, 10]});
+const lastLocationIcon = L.divIcon({className: 'user-location-dot user-location-dot--last',
+    iconSize: [20, 20], iconAnchor: [10, 10]});
 const locationLayer = L.layerGroup().addTo(map);
 const vehicleLayers = new Map([
     ['YANDEX', {label: 'Яндекс Карты', layer: L.layerGroup().addTo(map), markers: []}],
@@ -629,23 +631,23 @@ window.setVehicles = function (source, routes) {
     refreshBusIndicators();
 };
 
-function drawLocation(lat, lng, accuracy, approximate) {
+function drawLocation(lat, lng, accuracy, approximate, lastKnown) {
     const point = L.latLng(lat, lng);
     locationLayer.clearLayers();
     if (accuracy > 0) {
         L.circle(point, {
             pane: 'userLocation',
             radius: accuracy,
-            color: '#1762C4',
+            color: lastKnown ? '#6d7f88' : '#1762C4',
             weight: approximate ? 2 : 1,
-            dashArray: approximate ? '5 5' : null,
+            dashArray: approximate || lastKnown ? '5 5' : null,
             fillOpacity: 0.14,
             interactive: false
         }).addTo(locationLayer);
     }
     if (approximate) return point;
     L.marker(point, {
-        pane: 'userLocation', icon: locationIcon, interactive: false, keyboard: false
+        pane: 'userLocation', icon: lastKnown ? lastLocationIcon : locationIcon, interactive: false, keyboard: false
     }).addTo(locationLayer);
     return point;
 }
@@ -655,9 +657,9 @@ window.clearLocation = function () {
     locationLayer.clearLayers();
 };
 
-window.updateLocation = function (lat, lng, accuracy, approximate) {
+window.updateLocation = function (lat, lng, accuracy, approximate, lastKnown) {
     currentLocation = {lat, lng, accuracy, approximate};
-    drawLocation(lat, lng, accuracy, approximate);
+    drawLocation(lat, lng, accuracy, approximate, lastKnown);
 };
 
 window.centerOnLocation = function () {
