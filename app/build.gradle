@@ -1,0 +1,21 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'ru.tverbus.arrivals'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'ru.tverbus.arrivals'
+        minSdk 26
+        targetSdk 36
+        versionCode 15
+        versionName '0.15.0'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

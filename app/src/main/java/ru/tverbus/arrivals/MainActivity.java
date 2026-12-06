@@ -1,0 +1,2671 @@
+package ru.tverbus.arrivals;
+
+import android.Manifest;
+
+import android.app.Activity;
+import android.app.Dialog;
+import android.app.NotificationManager;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.text.InputFilter;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.time.Instant;
+import java.time.Duration;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+import ru.tverbus.arrivals.Arrivals.Result;
+import ru.tverbus.arrivals.Arrivals.Coordinate;
+import ru.tverbus.arrivals.Arrivals.Route;
+import ru.tverbus.arrivals.Arrivals.Source;
+import ru.tverbus.arrivals.Arrivals.Stop;
+import ru.tverbus.arrivals.Arrivals.Time;
+import ru.tverbus.arrivals.Arrivals.YandexStop;
+import ru.tverbus.arrivals.Arrivals.YandexBranch;
+import ru.tverbus.arrivals.Arrivals.YandexLine;
+
+public final class MainActivity extends Activity {
+    private record Palette(int background, int card, int ink, int muted, int accent, int pale,
+                           int border, int surface, int danger, int dangerPale, int handle) {}
+
+    private static final Palette LIGHT = new Palette(0xFFF8F8F2, 0xFFFFFFFF, 0xFF142D25, 0xFF50675D,
+            0xFF126449, 0xFFE8F2EB, 0xFFDCE7DF, 0xFFF2F6F1, 0xFF9E333C, 0xFFFBEDEF, 0xFFB8C9BE);
+    private static final Palette DARK = new Palette(0xFF111915, 0xFF19241E, 0xFFF0F6F1, 0xFFB2C5B8,
+            0xFF8DE1B7, 0xFF243C30, 0xFF35493D, 0xFF1E2C24, 0xFFFFADB3, 0xFF492A30, 0xFF708A7B);
+    private static final int WHITE = 0xFFFFFFFF;
+    private static final int HERO = 0xFF133D33;
+    private static final int ETA_PANEL = 0xFF17352E;
+    private static final int LIVE_TIME = 0xFFAFF2B8;
+    private static final int ARRIVAL_DETAIL = 0xFFD3E5DB;
+    private static final int MAX_VISIBLE_ARRIVALS = 6;
+    private static final int LOCATION_PERMISSION_REQUEST = 41;
+    private static final int NOTIFICATION_PERMISSION_REQUEST = 42;
+    private static final long LOCATION_TIMEOUT_MS = 24_000;
+    private static final long RECENT_FIX_NS = 30_000_000_000L;
+    private static final long CURRENT_FIX_NS = 10_000_000_000L;
+    private static final float MAX_LOCATION_ERROR_METERS = 2_500;
+    private static final float GOOD_LOCATION_ERROR_METERS = 40;
+    private static final long VEHICLE_REFRESH_MS = 30_000;
+    private static final long VOLGA_REFRESH_MS = 15_000;
+    private static final String ASSET_HOST = "appassets.androidplatform.net";
+    private static final String MAP_URL = "https://" + ASSET_HOST + "/assets/map.html";
+    private static final String OSM_CREDIT = "https://www.openstreetmap.org/copyright";
+    private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm", new Locale("ru"))
+            .withZone(ZoneId.of("Europe/Moscow"));
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService workers = Executors.newFixedThreadPool(3);
+    private final ExecutorService walkingWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService vehicleWorkers = Executors.newFixedThreadPool(3);
+    private final ExecutorService favoriteLineWorker = Executors.newSingleThreadExecutor();
+    private final Bustime bustime = new Bustime();
+    private final Map<Long, Stop> stops = new HashMap<>();
+    private final Map<Long, String> yandexIds = new HashMap<>();
+    private final Map<Source, SourceCard> cards = new EnumMap<>(Source.class);
+    private final EnumSet<Source> expanded = EnumSet.noneOf(Source.class);
+    private final Map<Source, Result> results = new EnumMap<>(Source.class);
+    private final Map<Source, CheckBox> vehicleSwitches = new EnumMap<>(Source.class);
+    private final Map<Source, Map<String, List<LiveVehicles.Position>>> vehiclePositions = new EnumMap<>(Source.class);
+    private final Map<String, FavoriteLine> favoriteLines = new LinkedHashMap<>();
+    private final Map<Source, Long> vehicleLastRequest = new EnumMap<>(Source.class);
+    private final Set<Long> vehicleRouteRequests = new LinkedHashSet<>();
+    private final EnumSet<Source> vehiclePending = EnumSet.noneOf(Source.class);
+    private final EnumSet<Source> vehicleFailed = EnumSet.noneOf(Source.class);
+
+    private final Runnable refreshLater = () -> refresh(null);
+    private final Runnable refreshVehiclesLater = this::refreshVehicleLayers;
+    private final Runnable locationTimeout = this::finishLocationSearch;
+    private final Runnable ticker = new Runnable() {
+        @Override public void run() {
+            render();
+            main.postDelayed(this, 5_000);
+        }
+    };
+
+    private SharedPreferences preferences;
+    private Palette colors;
+    private boolean darkTheme;
+    private String mapPageUrl;
+    private String savedMapCamera;
+    private boolean restoringMapCamera;
+    private boolean restoreMapTrip;
+    private long restoreChooserId = -1;
+    private Favorites favorites;
+    private CheckBox showFavoriteRoutes;
+    private List<Favorites.Entry> savedTrips = Collections.emptyList();
+    private Future<?> loadingFavoriteLines;
+    private int favoriteLineGeneration;
+    private LinearLayout mapScreen;
+    private LinearLayout routePanel;
+    private LinearLayout routeChoices;
+    private ScrollView routeScroll;
+    private TextView routePanelTitle;
+    private Button routePanelBack;
+    private TextView routePanelStatus;
+    private TextView routePanelDirection;
+    private TextView mapEta;
+    private Sheet boardRouteSheet;
+    private RouteChooser boardRouteChooser;
+    private ScrollView board;
+    private WebView map;
+    private TextView mapStatus;
+    private TextView vehicleStatus;
+    private Button mapRetry;
+    private Button locationButton;
+    private TextView stopTitle;
+    private TextView routeBadge;
+    private TextView stopAddress;
+    private TextView updateInfo;
+    private Button refreshButton;
+    private Button walkButton;
+    private Button alertButton;
+    private boolean mapReady;
+    private boolean loadingStops;
+    private Stop choosingStop;
+    private List<Route> choices;
+    private YandexStop chooserYandex;
+    private final Map<Source, Map<String, Result>> choiceForecasts = new EnumMap<>(Source.class);
+    private boolean active;
+    private boolean showBoard;
+    private boolean locationRequested;
+    private int selectionRequest;
+    private int queryRequest;
+    private volatile int vehicleGeneration;
+    private boolean fitFavoritesOnLoad;
+    private int cameraRevision;
+    private int pending;
+    private long lastRefresh;
+    private Stop stop;
+    private String route;
+    private JSONArray routePaths = new JSONArray();
+    private RouteGeometry.Plan routeGeometry;
+    private boolean approximateRoute;
+    private boolean routeLineStarted;
+    private boolean routeLineLoading;
+    private int routeLineRequest;
+    private ArrivalAlert.Target pendingAlert;
+    private int pendingAlertMinutes;
+    private boolean locateForWalk;
+    private WalkComparison walkComparison;
+    private LocationManager locationManager;
+    private LocationListener locationListener;
+    private Location bestLocation;
+
+    @Override protected void onCreate(Bundle state) {
+        preferences = getSharedPreferences("tver_bus", MODE_PRIVATE);
+        boolean systemDark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        darkTheme = preferences.getBoolean("dark_theme", systemDark);
+        colors = darkTheme ? DARK : LIGHT;
+        mapPageUrl = MAP_URL + (darkTheme ? "?theme=dark" : "");
+        if (darkTheme) setTheme(R.style.AppThemeDark);
+        super.onCreate(state);
+        if (state != null) {
+            savedMapCamera = state.getString("mapCamera");
+            restoringMapCamera = savedMapCamera != null;
+            restoreMapTrip = state.getBoolean("mapTrip");
+            restoreChooserId = state.getLong("chooserId", -1);
+        }
+        if (savedMapCamera == null) savedMapCamera = preferences.getString("map_viewport", null);
+        restoringMapCamera = savedMapCamera != null;
+        favorites = new Favorites(preferences);
+        savedTrips = favorites.entries();
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(colors.background());
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets safe = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+            } else {
+                view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            }
+            return insets;
+        });
+        buildMap();
+        buildBoard();
+        root.addView(mapScreen, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(board, new FrameLayout.LayoutParams(-1, -1));
+        board.setVisibility(View.GONE);
+        setContentView(root);
+        root.requestApplyInsets();
+        ArrivalAlert.Target opened = ArrivalAlert.readTarget(getIntent());
+        if (opened != null) {
+            openBoard(opened.stop(), opened.route(), null);
+            setIntent(new Intent(this, MainActivity.class));
+        }
+        boolean restore = opened == null && state != null && state.getBoolean("showBoard");
+        loadStops(restore);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        ArrivalAlert.Target opened = ArrivalAlert.readTarget(intent);
+        if (opened != null) openBoard(opened.stop(), opened.route(), null);
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        checkRelease(false);
+        active = true;
+        main.post(ticker);
+        if (hasArrivalScreen()) refresh(null);
+        if (!showBoard) {
+            loadFavoriteLines();
+            refreshVehicleLayers();
+        }
+    }
+
+    @Override protected void onStop() {
+        active = false;
+        suspendVehicleLayers();
+        stopLocating();
+        main.removeCallbacks(refreshLater);
+        main.removeCallbacks(ticker);
+        super.onStop();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putBoolean("showBoard", showBoard);
+        state.putBoolean("mapTrip", mapEta != null);
+        state.putLong("chooserId", !showBoard && choosingStop != null ? choosingStop.id() : -1);
+        state.putString("mapCamera", savedMapCamera);
+        super.onSaveInstanceState(state);
+    }
+
+    @Override protected void onDestroy() {
+        workers.shutdownNow();
+        walkingWorker.shutdownNow();
+        vehicleWorkers.shutdownNow();
+        favoriteLineWorker.shutdownNow();
+        main.removeCallbacksAndMessages(null);
+        map.removeJavascriptInterface("TverBus");
+        ((android.view.ViewGroup) map.getParent()).removeView(map);
+        map.destroy();
+        super.onDestroy();
+    }
+
+    private void buildMap() {
+        mapScreen = column();
+        mapScreen.setPadding(dp(12), dp(4), dp(12), dp(8));
+        LinearLayout heading = column();
+        heading.setPadding(dp(8), dp(8), dp(8), dp(14));
+        add(mapScreen, heading, 0);
+        LinearLayout titleBar = row();
+        add(heading, titleBar, 0);
+        Button layers = button("Настройки");
+        layers.setContentDescription("Открыть настройки");
+        titleBar.addView(layers, new LinearLayout.LayoutParams(-2, -2));
+        titleBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        showFavoriteRoutes = new CheckBox(this);
+        showFavoriteRoutes.setText("Избранные\nмаршруты");
+        showFavoriteRoutes.setContentDescription("Отображать избранные маршруты");
+        showFavoriteRoutes.setTextColor(colors.ink());
+        showFavoriteRoutes.setTextSize(12);
+        showFavoriteRoutes.setButtonTintList(ColorStateList.valueOf(colors.accent()));
+        showFavoriteRoutes.setMinHeight(dp(48));
+        showFavoriteRoutes.setPadding(dp(2), 0, dp(7), 0);
+        showFavoriteRoutes.setChecked(preferences.getBoolean("map_favorite_routes", false));
+        titleBar.addView(showFavoriteRoutes, new LinearLayout.LayoutParams(-2, -2));
+        showFavoriteRoutes.setOnCheckedChangeListener((view, checked) -> {
+            preferences.edit().putBoolean("map_favorite_routes", checked).apply();
+            restartFavoriteLayers();
+            if (checked) {
+                enableDefaultFavoriteSource();
+                if (savedTrips.isEmpty()) {
+                    Toast.makeText(this, "В избранном пока нет маршрутов", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+        titleBar.addView(favoritesButton(), new LinearLayout.LayoutParams(dp(48), dp(48)));
+        Button theme = button(darkTheme ? "Светлая тема" : "Тёмная тема");
+        theme.setOnClickListener(view -> {
+            theme.setEnabled(false);
+            preferences.edit().putBoolean("dark_theme", !darkTheme).apply();
+            if (mapReady) {
+                map.evaluateJavascript("readMapCamera()", camera -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    savedMapCamera = camera;
+                    recreate();
+                });
+            } else {
+                recreate();
+            }
+        });
+        LinearLayout vehicleControls = column();
+        vehicleControls.setVisibility(View.GONE);
+        add(heading, vehicleControls, 0);
+        addVehicleControls(vehicleControls);
+        add(vehicleControls, theme, 4);
+        Button updates = button("Репозиторий обновлений");
+        updates.setOnClickListener(view -> configureReleaseRepository());
+        add(vehicleControls, updates, 4);
+        CheckBox approaching = new CheckBox(this);
+        approaching.setText("Выделять автобусы к остановке");
+        approaching.setTextColor(colors.ink());
+        approaching.setChecked(preferences.getBoolean("approaching_buses", true));
+        add(vehicleControls, approaching, 0);
+        approaching.setOnCheckedChangeListener((view, checked) -> {
+            preferences.edit().putBoolean("approaching_buses", checked).apply();
+            if (mapReady) map.evaluateJavascript("setApproaching(" + checked + ")", null);
+        });
+        layers.setOnClickListener(view -> {
+            boolean expand = vehicleControls.getVisibility() != View.VISIBLE;
+            vehicleControls.setVisibility(expand ? View.VISIBLE : View.GONE);
+            layers.setContentDescription(expand ? "Закрыть настройки" : "Открыть настройки");
+        });
+        mapStatus = text("Загружаем остановки…", 13, colors.muted(), false);
+        add(heading, mapStatus, 3);
+        mapRetry = button("Повторить загрузку");
+        mapRetry.setVisibility(View.GONE);
+        mapRetry.setOnClickListener(view -> loadStops(false));
+        add(heading, mapRetry, 5);
+        locationButton = iconButton(R.drawable.ic_my_location, "Моё местоположение", colors.card(), colors.accent());
+        locationButton.setTooltipText("Моё местоположение");
+        locationButton.setElevation(dp(3));
+        locationButton.setEnabled(false);
+        locationButton.setOnClickListener(view -> locateOnMap());
+
+        FrameLayout mapFrame = new FrameLayout(this);
+        mapFrame.setBackground(shape(colors.pale(), 26));
+        mapFrame.setClipToOutline(true);
+        map = new WebView(this);
+        map.setBackgroundColor(colors.pale());
+        map.setContentDescription("Карта остановок Твери");
+        WebSettings settings = map.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setUserAgentString("TverBus-Android/0.2 ru.tverbus.arrivals");
+        map.addJavascriptInterface(new MapActions(), "TverBus");
+        map.setWebViewClient(new WebViewClient() {
+            @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                String path = uri.getPath();
+                if (!"https".equals(uri.getScheme()) || !ASSET_HOST.equals(uri.getHost())
+                        || path == null || !path.matches("/assets/[A-Za-z0-9./_-]+") || path.contains("..")) {
+                    return null;
+                }
+                String mime = path.endsWith(".js") ? "text/javascript" : path.endsWith(".css") ? "text/css"
+                        : path.endsWith(".png") ? "image/png" : "text/html";
+                try {
+                    return new WebResourceResponse(mime, "image/png".equals(mime) ? null : "UTF-8",
+                            getAssets().open(path.substring("/assets/".length())));
+                } catch (IOException missing) {
+                    return null;
+                }
+            }
+
+            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                String destination = request.getUrl().toString();
+                if (request.isForMainFrame() && (OSM_CREDIT.equals(destination) || WalkingTime.REPORT_MAP.equals(destination))) {
+                    external(request.getUrl());
+                }
+                return true;
+            }
+
+            @Override public void onPageFinished(WebView view, String url) {
+                if (mapPageUrl.equals(url)) {
+                    mapReady = true;
+                    map.evaluateJavascript("setApproaching(" + approaching.isChecked() + ")", null);
+                    boolean keepCamera = restoringMapCamera || savedMapCamera != null;
+                    if (savedMapCamera != null) {
+                        map.evaluateJavascript("restoreMapCamera(" + savedMapCamera + ")", null);
+                        savedMapCamera = null;
+                    }
+                    fitFavoritesOnLoad |= !keepCamera && showFavoriteRoutes.isChecked() && cameraRevision == 0;
+                    locationButton.setEnabled(locationListener == null);
+                    publishStops();
+                    if (stops.isEmpty()) publishRouteLine();
+                    loadFavoriteLines();
+                    refreshVehicleLayers();
+                }
+            }
+        });
+        mapFrame.addView(map, new FrameLayout.LayoutParams(-1, -1));
+        FrameLayout.LayoutParams locationParams = new FrameLayout.LayoutParams(dp(48), dp(48),
+                Gravity.TOP | Gravity.START);
+        locationParams.setMargins(dp(12), dp(12), dp(12), dp(10));
+        mapFrame.addView(locationButton, locationParams);
+        mapScreen.addView(mapFrame, new LinearLayout.LayoutParams(-1, 0, 1f));
+        buildRoutePanel();
+        map.loadUrl(mapPageUrl);
+    }
+
+    private void buildRoutePanel() {
+        routePanel = new LinearLayout(this) {
+            private float startX;
+            private float startY;
+            private boolean canOpenBoard;
+
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN -> {
+                        canOpenBoard = mapEta != null && !showBoard;
+                        startX = event.getRawX();
+                        startY = event.getRawY();
+                    }
+                    case MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> canOpenBoard = false;
+                    case MotionEvent.ACTION_UP -> {
+                        float up = startY - event.getRawY();
+                        float sideways = Math.abs(event.getRawX() - startX);
+                        if (canOpenBoard && mapEta != null && !showBoard && stop != null
+                                && up >= dp(36) && up > sideways * 1.4f) {
+                            MotionEvent cancel = MotionEvent.obtain(event);
+                            cancel.setAction(MotionEvent.ACTION_CANCEL);
+                            super.dispatchTouchEvent(cancel);
+                            cancel.recycle();
+                            canOpenBoard = false;
+                            openBoard(stop, route, null);
+                            return true;
+                        }
+                    }
+                    default -> { }
+                }
+                return super.dispatchTouchEvent(event);
+            }
+
+            @Override public boolean onTouchEvent(MotionEvent event) {
+                return mapEta != null || super.onTouchEvent(event);
+            }
+        };
+        routePanel.setOrientation(LinearLayout.VERTICAL);
+        routePanel.setBackground(outlined(colors.card(), 24));
+        routePanel.setPadding(dp(12), dp(5), dp(12), dp(8));
+        if (Build.VERSION.SDK_INT >= 28) routePanel.setAccessibilityPaneTitle("Маршруты остановки");
+        LinearLayout header = row();
+        routePanelBack = iconButton(R.drawable.ic_arrow_back, "Назад к автобусам на остановке",
+                colors.pale(), colors.accent());
+        routePanelBack.setVisibility(View.GONE);
+        routePanelBack.setOnClickListener(view -> chooseRoute(stop));
+        LinearLayout.LayoutParams backParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+        backParams.setMarginEnd(dp(8));
+        header.addView(routePanelBack, backParams);
+        routePanelTitle = text("", 19, colors.ink(), true);
+        routePanelTitle.setMaxLines(2);
+        markHeading(routePanelTitle);
+        header.addView(routePanelTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        Button close = iconButton(R.drawable.ic_close_panel, "Закрыть панель маршрута", colors.pale(), colors.accent());
+        close.setOnClickListener(view -> closeRoutePanel());
+        header.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        add(routePanel, header, 0);
+        routePanelDirection = text("", 13, colors.muted(), false);
+        routePanelDirection.setVisibility(View.GONE);
+        add(routePanel, routePanelDirection, 0);
+        routePanelStatus = text("", 12, colors.muted(), false);
+        add(routePanel, routePanelStatus, 0);
+        routeScroll = cappedScroll(0.26f);
+        routeChoices = column();
+        routeScroll.addView(routeChoices, new ScrollView.LayoutParams(-1, -2));
+        add(routePanel, routeScroll, 3);
+        routePanel.setVisibility(View.GONE);
+        add(mapScreen, routePanel, 5);
+        map.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (mapReady && bottom - top != oldBottom - oldTop) map.evaluateJavascript("resizeMap()", null);
+        });
+    }
+
+    private void addVehicleControls(LinearLayout heading) {
+        LinearLayout toggles = row();
+        toggles.setPadding(dp(3), dp(3), dp(3), dp(3));
+        toggles.setBackground(outlined(colors.card(), 18));
+        add(heading, toggles, 9);
+        for (Source source : Source.values()) {
+            CheckBox toggle = new CheckBox(this);
+            toggle.setText(source == Source.YANDEX ? "Яндекс" : source.label);
+            toggle.setTextColor(colors.ink());
+            toggle.setTextSize(13);
+            toggle.setGravity(Gravity.CENTER_VERTICAL);
+            toggle.setMinimumHeight(dp(46));
+            int color = sourceColor(source);
+            toggle.setButtonTintList(ColorStateList.valueOf(color));
+            toggle.setChecked(preferences.getBoolean("map_vehicles_" + source.name(), false));
+            styleSourceToggle(toggle, source);
+            toggle.setContentDescription("Автобусы: " + source.label);
+            vehicleSwitches.put(source, toggle);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
+            params.setMargins(dp(1), 0, dp(1), 0);
+            toggles.addView(toggle, params);
+            toggle.setOnCheckedChangeListener((view, checked) -> {
+                styleSourceToggle(toggle, source);
+                cameraRevision++;
+                fitFavoritesOnLoad = false;
+                preferences.edit().putBoolean("map_vehicles_" + source.name(), checked).apply();
+                if (!checked) {
+                    vehiclePositions.remove(source);
+                    vehicleFailed.remove(source);
+                    vehicleLastRequest.remove(source);
+                    publishVehicles(source);
+                }
+                refreshVehicleLayers();
+            });
+        }
+        vehicleStatus = text("", 13, colors.muted(), false);
+        vehicleStatus.setVisibility(View.GONE);
+        add(heading, vehicleStatus, 5);
+    }
+
+    private int sourceColor(Source source) {
+        return switch (source) {
+            case YANDEX -> darkTheme ? 0xFFFF919A : 0xFFBE303C;
+            case VOLGA -> darkTheme ? 0xFF9AC6FF : 0xFF1D5DBA;
+            case BUSTIME -> darkTheme ? 0xFF85DFAB : 0xFF117746;
+        };
+    }
+
+    private void styleSourceToggle(CheckBox toggle, Source source) {
+        toggle.setTextColor(toggle.isChecked() && !darkTheme ? sourceColor(source) : colors.ink());
+        int fill = toggle.isChecked() ? switch (source) {
+            case YANDEX -> darkTheme ? 0xFF482A2E : 0xFFFCEEF0;
+            case VOLGA -> darkTheme ? 0xFF23374C : 0xFFEDF2FB;
+            case BUSTIME -> colors.pale();
+        } : colors.card();
+        toggle.setBackground(new RippleDrawable(ColorStateList.valueOf(0x170A624A), shape(fill, 13), null));
+    }
+
+    private void refreshVehicleLayers() {
+        main.removeCallbacks(refreshVehiclesLater);
+        renderVehicleStatus();
+        if (!active || showBoard || !mapReady
+                || vehicleSwitches.values().stream().noneMatch(CheckBox::isChecked)) return;
+
+        Map<String, List<Stop>> targets = favoriteRouteGroups();
+        boolean includeFavorites = !targets.isEmpty();
+        if (stop != null && route != null) addVehicleTarget(targets, route, stop);
+        if (targets.isEmpty()) return;
+        int generation = vehicleGeneration;
+        long now = SystemClock.elapsedRealtime();
+        long refreshDelay = VEHICLE_REFRESH_MS;
+        for (Map.Entry<Source, CheckBox> layer : vehicleSwitches.entrySet()) {
+            Source source = layer.getKey();
+            if (!layer.getValue().isChecked()) continue;
+            long interval = source == Source.VOLGA ? VOLGA_REFRESH_MS : VEHICLE_REFRESH_MS;
+            Long last = vehicleLastRequest.get(source);
+            long untilDue = last == null ? 0 : interval - (now - last);
+            if (untilDue > 0) {
+                refreshDelay = Math.min(refreshDelay, untilDue);
+                continue;
+            }
+            refreshDelay = Math.min(refreshDelay, interval);
+            if (!vehiclePending.add(source)) continue;
+            vehicleLastRequest.put(source, now);
+            vehicleWorkers.execute(() -> {
+                if (generation != vehicleGeneration) return;
+                Map<String, List<LiveVehicles.Position>> positions;
+                try {
+                    positions = switch (source) {
+                        case YANDEX -> yandexVehicles(targets, includeFavorites);
+                        case VOLGA -> LiveVehicles.volga(targets.keySet());
+                        case BUSTIME -> bustimeVehicles(targets, generation);
+                    };
+                } catch (IOException | JSONException unavailable) {
+                    positions = null;
+                }
+                Map<String, List<LiveVehicles.Position>> received = positions;
+                main.post(() -> {
+                    if (isDestroyed() || vehicleGeneration != generation) return;
+                    vehiclePending.remove(source);
+                    if (!vehicleSwitches.get(source).isChecked()) return;
+                    if (received == null) {
+                        vehicleFailed.add(source);
+                        vehiclePositions.remove(source);
+                    } else {
+                        vehicleFailed.remove(source);
+                        Map<String, List<LiveVehicles.Position>> previous = vehiclePositions.get(source);
+                        if (source == Source.BUSTIME && last != null && previous != null) {
+                            received.replaceAll((number, points) ->
+                                    LiveVehicles.bustimeBearings(previous.get(number), points, now - last));
+                        }
+                        vehiclePositions.put(source, received);
+                    }
+                    publishVehicles(source);
+                    renderVehicleStatus();
+                });
+            });
+        }
+        renderVehicleStatus();
+        main.postDelayed(refreshVehiclesLater, refreshDelay);
+    }
+
+    private Map<String, List<Stop>> favoriteRouteGroups() {
+        Map<String, List<Stop>> groups = new LinkedHashMap<>();
+        if (showFavoriteRoutes.isChecked()) {
+            for (Favorites.Entry trip : savedTrips) addVehicleTarget(groups, trip.route(), trip.stop());
+        }
+        return groups;
+    }
+
+    private static void addVehicleTarget(Map<String, List<Stop>> targets, String number, Stop platform) {
+        for (Map.Entry<String, List<Stop>> target : targets.entrySet()) {
+            if (!Arrivals.sameName(target.getKey(), number)) continue;
+            if (target.getValue().stream().noneMatch(saved -> saved.id() == platform.id())) {
+                target.getValue().add(platform);
+            }
+            return;
+        }
+        List<Stop> platforms = new ArrayList<>();
+        platforms.add(platform);
+        targets.put(number, platforms);
+    }
+
+    private static Map<String, List<LiveVehicles.Position>> yandexVehicles(Map<String, List<Stop>> targets,
+            boolean includeFavorites)
+            throws IOException, JSONException {
+        List<Stop> platforms = new ArrayList<>();
+        for (List<Stop> group : targets.values()) platforms.addAll(group);
+        Stop first = platforms.get(0);
+        if (!includeFavorites) {
+            return LiveVehicles.yandex(first.lat(), first.lng(), 13, targets.keySet());
+        }
+        double south = first.lat();
+        double north = south;
+        double west = first.lng();
+        double east = west;
+        for (Stop platform : platforms) {
+            south = Math.min(south, platform.lat());
+            north = Math.max(north, platform.lat());
+            west = Math.min(west, platform.lng());
+            east = Math.max(east, platform.lng());
+        }
+        double lat = (south + north) / 2;
+        double lng = (west + east) / 2;
+        try {
+            Map<String, List<LiveVehicles.Position>> city = LiveVehicles.yandex(lat, lng, 12, targets.keySet());
+            if (city.values().stream().anyMatch(points -> !points.isEmpty())) return city;
+        } catch (IOException | JSONException ignored) {
+            // Retry with the usual map zoom if the wide view is unavailable.
+        }
+        return LiveVehicles.yandex(lat, lng, 13, targets.keySet());
+    }
+
+    private record BustimeTarget(Stop platform, Set<String> numbers) {}
+
+    private Map<String, List<LiveVehicles.Position>> bustimeVehicles(Map<String, List<Stop>> targets, int generation)
+            throws IOException {
+        Map<Long, BustimeTarget> byStop = new LinkedHashMap<>();
+        for (Map.Entry<String, List<Stop>> target : targets.entrySet()) {
+            for (Stop platform : target.getValue()) {
+                byStop.computeIfAbsent(platform.id(), ignored -> new BustimeTarget(platform, new LinkedHashSet<>()))
+                        .numbers().add(target.getKey());
+            }
+        }
+        Map<String, List<LiveVehicles.Position>> positions = LiveVehicles.emptyRoutes(targets.keySet());
+        boolean received = false;
+        for (BustimeTarget target : byStop.values()) {
+            if (generation != vehicleGeneration || Thread.currentThread().isInterrupted()) return positions;
+            try {
+                Map<String, List<LiveVehicles.Position>> page = bustime.vehicles(target.platform(), target.numbers());
+                page.forEach((number, points) -> LiveVehicles.mergeBustime(positions.get(number), points));
+                received = true;
+            } catch (IOException | JSONException ignored) {
+                // A missing stop page must not hide the other favorite routes.
+            }
+        }
+        if (!received) throw new IOException("Bustime stop pages unavailable");
+        return positions;
+    }
+
+    private void suspendVehicleLayers() {
+        main.removeCallbacks(refreshVehiclesLater);
+        vehicleGeneration++;
+        vehiclePending.clear();
+        vehicleLastRequest.clear();
+        vehiclePositions.clear();
+        vehicleFailed.clear();
+        fitFavoritesOnLoad = false;
+        for (Source source : vehicleSwitches.keySet()) publishVehicles(source);
+    }
+
+    private void publishVehicles(Source source) {
+        if (!mapReady) return;
+        JSONArray routes = new JSONArray();
+        Map<String, List<LiveVehicles.Position>> positions = vehiclePositions.get(source);
+        if (positions != null) {
+            for (Map.Entry<String, List<LiveVehicles.Position>> entry : positions.entrySet()) {
+                JSONArray coordinates = new JSONArray();
+                for (LiveVehicles.Position point : entry.getValue()) {
+                    try {
+                        JSONArray marker = new JSONArray().put(point.lat()).put(point.lng())
+                                .put(point.bearing() == null ? JSONObject.NULL : point.bearing())
+                                .put(point.id()).put(point.variant()).put(point.fixTime()).put(point.routeDirection());
+                        coordinates.put(marker);
+                    } catch (JSONException malformed) {
+                        // Skip an individual unusable point.
+                    }
+                }
+                routes.put(new JSONArray().put(entry.getKey()).put(coordinates));
+            }
+        }
+        map.evaluateJavascript("setVehicles(" + JSONObject.quote(source.name()) + "," + routes + ")", null);
+    }
+
+    private void renderVehicleStatus() {
+        if (vehicleStatus == null) return;
+        boolean any = vehicleSwitches.values().stream().anyMatch(CheckBox::isChecked);
+        boolean favoritesShown = showFavoriteRoutes.isChecked();
+        Map<String, List<Stop>> groups = favoriteRouteGroups();
+        vehicleStatus.setVisibility(any || favoritesShown ? View.VISIBLE : View.GONE);
+        if (favoritesShown && groups.isEmpty()) {
+            vehicleStatus.setText("В избранном пока нет маршрутов");
+            return;
+        }
+        if (!favoritesShown && (stop == null || route == null)) {
+            vehicleStatus.setText("Выберите остановку и маршрут, чтобы увидеть автобусы.");
+            return;
+        }
+        StringBuilder status = favoritesShown ? new StringBuilder("Избранные маршруты: ").append(groups.size())
+                : new StringBuilder("Маршрут № ").append(route);
+        for (Map.Entry<Source, CheckBox> layer : vehicleSwitches.entrySet()) {
+            if (!layer.getValue().isChecked()) continue;
+            Source source = layer.getKey();
+            Map<String, List<LiveVehicles.Position>> positions = vehiclePositions.get(source);
+            status.append(" · ").append(source == Source.YANDEX ? "Яндекс" : source.label).append(": ");
+            if (positions != null) {
+                int count = positions.values().stream().mapToInt(List::size).sum();
+                status.append(count == 0 ? "нет GPS" : Integer.toString(count));
+            }
+            else if (vehicleFailed.contains(source)) status.append("недоступен");
+            else status.append("…");
+        }
+        vehicleStatus.setText(status);
+    }
+
+    private void centerVehicleRoute() {
+        if (mapReady && stop != null && !showFavoriteRoutes.isChecked()
+                && vehicleSwitches.values().stream().anyMatch(CheckBox::isChecked)) {
+            map.evaluateJavascript("showRouteStop(" + stop.lat() + "," + stop.lng() + ")", null);
+        }
+    }
+
+    private void buildBoard() {
+        board = new ScrollView(this) {
+            private float startX;
+            private float startY;
+            private boolean canGoBack;
+
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN -> {
+                        canGoBack = getScrollY() == 0;
+                        startX = event.getX();
+                        startY = event.getY();
+                    }
+                    case MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> canGoBack = false;
+                    case MotionEvent.ACTION_UP -> {
+                        float dy = event.getY() - startY;
+                        float dx = Math.abs(event.getX() - startX);
+                        if (canGoBack && showBoard && dy >= dp(72) && dy > dx * 1.4f && getScrollY() == 0) {
+                            MotionEvent cancel = MotionEvent.obtain(event);
+                            cancel.setAction(MotionEvent.ACTION_CANCEL);
+                            super.dispatchTouchEvent(cancel);
+                            cancel.recycle();
+                            canGoBack = false;
+                            openMap();
+                            return true;
+                        }
+                    }
+                    default -> { }
+                }
+                return super.dispatchTouchEvent(event);
+            }
+        };
+        board.setFillViewport(true);
+        LinearLayout content = column();
+        content.setPadding(dp(16), dp(5), dp(16), dp(16));
+        board.addView(content, new ScrollView.LayoutParams(-1, -2));
+        board.setVerticalScrollBarEnabled(false);
+
+        LinearLayout toolbar = row();
+        add(content, toolbar, 0);
+        Button back = button("Карта");
+        setButtonIcon(back, R.drawable.ic_list_chevron, colors.accent());
+        back.setContentDescription("Свернуть табло и вернуться на карту");
+        back.setOnClickListener(view -> openMap());
+        toolbar.addView(back, new LinearLayout.LayoutParams(-2, -2));
+        updateInfo = text("", 13, colors.muted(), false);
+        updateInfo.setGravity(Gravity.END);
+        LinearLayout.LayoutParams updateParams = new LinearLayout.LayoutParams(0, -2, 1);
+        updateParams.setMargins(dp(8), 0, dp(8), 0);
+        toolbar.addView(updateInfo, updateParams);
+        LinearLayout.LayoutParams savedParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+        savedParams.setMarginEnd(dp(6));
+        toolbar.addView(favoritesButton(), savedParams);
+        refreshButton = button("");
+        setButtonIcon(refreshButton, R.drawable.ic_refresh_board, colors.accent());
+        refreshButton.setContentDescription("Обновить прогнозы");
+        refreshButton.setOnClickListener(view -> refresh(null));
+        toolbar.addView(refreshButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
+
+        LinearLayout tripHeader = row();
+        add(content, tripHeader, 10);
+        LinearLayout stopLabels = column();
+        tripHeader.addView(stopLabels, new LinearLayout.LayoutParams(0, -2, 1));
+        stopTitle = text("", 22, colors.ink(), true);
+        markHeading(stopTitle);
+        add(stopLabels, stopTitle, 0);
+        stopAddress = text("", 13, colors.muted(), false);
+        add(stopLabels, stopAddress, 2);
+        Button choose = button("");
+        choose.setOnClickListener(view -> chooseRoute(stop));
+        setButtonIcon(choose, R.drawable.ic_list_chevron, colors.accent(), true);
+        routeBadge = choose;
+        LinearLayout.LayoutParams chooseParams = new LinearLayout.LayoutParams(-2, -2);
+        chooseParams.setMarginStart(dp(8));
+        tripHeader.addView(choose, chooseParams);
+
+        LinearLayout tools = row();
+        add(content, tools, 8);
+        walkButton = button("Успею?");
+        walkButton.setOnClickListener(view -> locate(true));
+        tools.addView(walkButton, new LinearLayout.LayoutParams(0, -2, 1));
+        alertButton = button("Напомнить", HERO, WHITE);
+        setButtonIcon(alertButton, R.drawable.ic_arrival_bell, WHITE);
+        alertButton.setOnClickListener(view -> chooseAlert());
+        LinearLayout.LayoutParams alertParams = new LinearLayout.LayoutParams(0, -2, 1);
+        alertParams.setMarginStart(dp(8));
+        tools.addView(alertButton, alertParams);
+
+        for (Source source : Source.values()) {
+            createSourceCard(content, source);
+        }
+    }
+
+    private void createSourceCard(LinearLayout content, Source source) {
+        LinearLayout card = panel(colors.card(), 20);
+        card.setPadding(dp(12), dp(10), dp(12), dp(8));
+        card.setBackground(outlined(colors.card(), 20));
+        add(content, card, 8);
+
+        LinearLayout heading = row();
+        add(card, heading, 0);
+        View mark = new View(this);
+        mark.setBackground(shape(sourceColor(source), 5));
+        heading.addView(mark, new LinearLayout.LayoutParams(dp(8), dp(8)));
+        TextView label = text(source.label, 17, colors.ink(), true);
+        markHeading(label);
+        LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(0, -2, 1);
+        labelParams.setMarginStart(dp(8));
+        heading.addView(label, labelParams);
+
+        Button toggle = iconButton(R.drawable.ic_list_chevron, "Показать остальные автобусы",
+                colors.card(), colors.accent());
+        toggle.setOnClickListener(view -> {
+            if (!expanded.remove(source)) expanded.add(source);
+            renderSource(source, Instant.now());
+        });
+        heading.addView(toggle, new LinearLayout.LayoutParams(dp(48), dp(44)));
+        TextView status = text("", 14, colors.muted(), false);
+        add(card, status, 7);
+
+        LinearLayout arrivals = column();
+        add(card, arrivals, 2);
+        List<ArrivalRow> rows = new ArrayList<>();
+        for (int i = 0; i < MAX_VISIBLE_ARRIVALS; i++) {
+            LinearLayout item = column();
+            add(arrivals, item, i == 0 ? 0 : 7);
+            if (i > 0) {
+                View divider = new View(this);
+                divider.setBackgroundColor(colors.border());
+                item.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+            }
+            LinearLayout timing = row();
+            timing.setPadding(dp(9), 0, dp(9), 0);
+            timing.setBackground(shape(ETA_PANEL, 9));
+            add(item, timing, i == 0 ? 0 : 5);
+            TextView waiting = text("", i == 0 ? 20 : 17, WHITE, true);
+            timing.addView(waiting, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView clock = text("", 15, WHITE, true);
+            clock.setPadding(dp(8), 0, 0, 0);
+            timing.addView(clock, new LinearLayout.LayoutParams(-2, -2));
+            TextView detail = text("", 12, colors.muted(), false);
+            add(item, detail, 3);
+            rows.add(new ArrivalRow(item, waiting, clock, detail));
+        }
+        cards.put(source, new SourceCard(status, arrivals, rows, toggle));
+    }
+
+    private String checkedReleaseRepository;
+
+    private void configureReleaseRepository() {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("владелец/репозиторий");
+        input.setText(preferences.getString("release_repo", "KOKODOBA223/TverBus"));
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                .setTitle("Публичный репозиторий GitHub").setView(input)
+                .setNegativeButton("Отмена", null).setPositiveButton("Сохранить", null).create();
+        dialog.show();
+        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String repository = input.getText().toString().trim()
+                    .replaceFirst("^https://github\\.com/", "").replaceFirst("/$", "");
+            if (!repository.isEmpty() && !repository.matches("[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")) {
+                input.setError("Укажите владельца и имя репозитория");
+                return;
+            }
+            preferences.edit().putString("release_repo", repository).apply();
+            dialog.dismiss();
+            checkRelease(true);
+        });
+    }
+
+    private void checkRelease(boolean manual) {
+        String repo = preferences.getString("release_repo", "KOKODOBA223/TverBus");
+        if (repo.isEmpty() || (!manual && repo.equals(checkedReleaseRepository))) return;
+        checkedReleaseRepository = repo;
+        workers.execute(() -> {
+            ReleaseUpdate update = null;
+            boolean failed = false;
+            try {
+                String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+                update = ReleaseUpdate.latest(repo, version);
+            } catch (Exception unavailable) {
+                failed = true;
+            }
+            ReleaseUpdate result = update;
+            boolean error = failed;
+            main.post(() -> {
+                if (isFinishing() || isDestroyed() || !repo.equals(preferences.getString("release_repo", "KOKODOBA223/TverBus"))) return;
+                if (result != null) new android.app.AlertDialog.Builder(this)
+                        .setTitle("Доступна версия " + result.version())
+                        .setMessage("Открыть выпуск GitHub, чтобы скачать и установить APK?")
+                        .setNegativeButton("Позже", null)
+                        .setPositiveButton("Открыть выпуск", (dialog, which) -> external(Uri.parse(result.url())))
+                        .show();
+                else if (manual) Toast.makeText(this, error ? "Не удалось проверить выпуски" : "Новых версий нет", Toast.LENGTH_SHORT).show();
+            });
+        });
+    }
+
+    private void loadStops(boolean restore) {
+        if (loadingStops) return;
+        loadingStops = true;
+        int initialCamera = cameraRevision;
+        mapStatus.setText("Загружаем остановки…");
+        mapStatus.setVisibility(View.VISIBLE);
+        mapRetry.setVisibility(View.GONE);
+        workers.execute(() -> {
+            List<Stop> loaded = null;
+            try {
+                loaded = Arrivals.stops();
+            } catch (IOException | JSONException ignored) {
+                // The passenger can retry the request from the map.
+            }
+            List<Stop> response = loaded;
+            main.post(() -> {
+                if (isDestroyed()) return;
+                loadingStops = false;
+                if (response == null || response.isEmpty()) {
+                    mapStatus.setText("Остановки не загрузились. Проверьте подключение.");
+                    mapRetry.setVisibility(View.VISIBLE);
+                    return;
+                }
+                for (Stop item : response) stops.put(item.id(), item);
+                mapStatus.setVisibility(View.GONE);
+                publishStops();
+                Stop saved = stops.get(preferences.getLong("platform", -1));
+                String number = preferences.getString("routeNumber", "");
+                if (saved != null && !number.isEmpty() && stop == null) {
+                    if (restore && !locationRequested && choosingStop == null && !showBoard) {
+                        openBoard(saved, number, null);
+                    } else {
+                        suspendVehicleLayers();
+                        stop = saved;
+                        route = number;
+                        boolean keepInitialFraming = !restoringMapCamera && initialCamera == cameraRevision
+                                && !locationRequested;
+                        if (keepInitialFraming) {
+                            fitFavoritesOnLoad = showFavoriteRoutes.isChecked();
+                            centerVehicleRoute();
+                        }
+                        if (choosingStop == null && restoreMapTrip) showMapTrip(null, null);
+                        else loadRouteLine(null, null);
+                        refreshVehicleLayers();
+                    }
+                }
+                Stop chooser = stops.get(restoreChooserId);
+                restoreChooserId = -1;
+                if (chooser != null && !showBoard && choosingStop == null) chooseRoute(chooser);
+                restoringMapCamera = false;
+            });
+        });
+    }
+
+    private void publishStops() {
+        if (!mapReady || stops.isEmpty()) return;
+        JSONArray rows = new JSONArray();
+        for (Stop item : stops.values()) {
+            JSONArray row = new JSONArray();
+            try {
+                row.put(item.id()).put(item.lat()).put(item.lng()).put(item.name());
+                rows.put(row);
+            } catch (JSONException invalidCoordinates) {
+                // A single malformed coordinate should not hide the other stops.
+            }
+        }
+        map.evaluateJavascript("setStops(" + rows + ")", null);
+        publishRouteLine();
+    }
+
+    public final class MapActions {
+        @JavascriptInterface public void saveViewport(double lat, double lng, int zoom) {
+            if (Arrivals.coordinate(lat, lng) == null || zoom < 11 || zoom > 19) return;
+            main.post(() -> {
+                if (showBoard || isDestroyed()) return;
+                String viewport = "{\"lat\":" + lat + ",\"lng\":" + lng + ",\"zoom\":" + zoom + "}";
+                preferences.edit().putString("map_viewport", viewport).apply();
+            });
+        }
+
+        @JavascriptInterface public void copyRouteDetails(String details) {
+            if (details == null || details.length() > 500 || details.trim().isEmpty()) return;
+            main.post(() -> {
+                if (isDestroyed()) return;
+                getSystemService(android.content.ClipboardManager.class).setPrimaryClip(
+                        android.content.ClipData.newPlainText("Маршрут автобуса", details));
+                if (Build.VERSION.SDK_INT < 33) Toast.makeText(MainActivity.this, "Данные скопированы", Toast.LENGTH_SHORT).show();
+            });
+        }
+
+        @JavascriptInterface public void previewVolgaRoute(long id, String number) {
+            main.post(() -> loadVehicleRoute(id, number));
+        }
+
+        @JavascriptInterface public void selectStop(long id) {
+            main.post(() -> {
+                Stop selected = stops.get(id);
+                if (!showBoard && selected != null && !isDestroyed()) {
+                    chooseRoute(selected);
+                }
+            });
+        }
+    }
+
+    private void chooseRoute(Stop selected) {
+        int request = ++selectionRequest;
+        removeRouteSearch();
+        comparingRoutes = false;
+        comparedRoutes.clear();
+        comparisonStatus = null;
+        stopMapArrivals();
+        choosingStop = selected;
+        choices = null;
+        chooserYandex = null;
+        choiceForecasts.clear();
+        RouteChooser chooser;
+        if (showBoard) {
+            if (boardRouteSheet == null) {
+                Sheet sheet = sheet("Выберите автобус", selected.name());
+                TextView status = text("", 13, colors.muted(), false);
+                add(sheet.body(), status, 0);
+                LinearLayout rows = column();
+                add(sheet.body(), rows, 6);
+                boardRouteChooser = new RouteChooser(status, sheet.scroll(), rows);
+                boardRouteSheet = sheet;
+                sheet.dialog().setOnDismissListener(dialog -> {
+                    if (boardRouteSheet == sheet) closeRoutePanel();
+                });
+                showSheet(sheet);
+            }
+            chooser = boardRouteChooser;
+        } else {
+            routePanelTitle.setText(selected.name());
+            showPlatformDetail(selected.address());
+            chooser = new RouteChooser(routePanelStatus, routeScroll, routeChoices);
+            routePanelBack.setVisibility(View.GONE);
+            revealRoutePanel();
+            publishRouteLine();
+        }
+        chooser.status().setText("Загружаем маршруты…");
+        chooser.status().setVisibility(View.VISIBLE);
+        if (routeSearch == null) installRouteSearch(chooser);
+        chooser.rows().removeAllViews();
+        chooser.scroll().scrollTo(0, 0);
+
+        workers.execute(() -> {
+            List<Route> loaded = null;
+            try {
+                loaded = Arrivals.volgaRoutes(selected);
+            } catch (IOException | JSONException ignored) {
+                // Show a clear status if the operator is unreachable.
+            }
+            List<Route> response = loaded;
+            main.post(() -> {
+                if (!isChoosing(request)) return;
+                if (response == null) {
+                    chooser.status().setText("Не удалось загрузить маршруты");
+                    Button retry = button("Попробовать ещё раз");
+                    retry.setOnClickListener(view -> chooseRoute(selected));
+                    add(chooser.rows(), retry, 4);
+                    return;
+                }
+                choices = response;
+                if (choices.isEmpty()) {
+                    chooser.status().setText("Для этой остановки пока нет маршрутов");
+                    return;
+                }
+                List<String> numbers = new ArrayList<>();
+                for (Route candidate : choices) {
+                    if (!numbers.contains(candidate.number())) numbers.add(candidate.number());
+                }
+                Map<String, Result> volga = new HashMap<>();
+                Instant now = Instant.now();
+                for (String number : numbers) volga.put(number, Arrivals.volga(choices, number, now));
+                choiceForecasts.put(Source.VOLGA, volga);
+                showRouteChoices(chooser);
+                loadChoiceForecasts(selected, request, numbers, chooser);
+            });
+        });
+    }
+
+    private boolean isChoosing(int request) {
+        return request == selectionRequest && choosingStop != null && !isDestroyed();
+    }
+
+    private void loadChoiceForecasts(Stop selected, int request, List<String> numbers, RouteChooser chooser) {
+        String cachedId = yandexIds.get(selected.id());
+        workers.execute(() -> {
+            YandexStop data = null;
+            Map<String, Result> forecasts = new HashMap<>();
+            try {
+                data = Arrivals.yandexStop(cachedId == null ? Arrivals.findYandexStop(selected) : cachedId);
+                Instant now = Instant.now();
+                for (String number : numbers) forecasts.put(number, data.forecast(number, now));
+            } catch (IOException | JSONException ignored) {
+                // Leave unavailable forecasts blank.
+            }
+            YandexStop received = data;
+            main.post(() -> {
+                if (!isChoosing(request)) return;
+                chooserYandex = received;
+                if (received != null && !received.id().isEmpty()) yandexIds.put(selected.id(), received.id());
+                choiceForecasts.put(Source.YANDEX, forecasts);
+                showRouteChoices(chooser);
+            });
+        });
+        workers.execute(() -> {
+            Map<String, Result> forecasts;
+            try {
+                forecasts = bustime.forecasts(selected, numbers);
+            } catch (IOException | JSONException ignored) {
+                forecasts = Collections.emptyMap();
+            }
+            Map<String, Result> received = forecasts;
+            main.post(() -> {
+                if (!isChoosing(request)) return;
+                choiceForecasts.put(Source.BUSTIME, received);
+                showRouteChoices(chooser);
+            });
+        });
+    }
+
+    private final Set<String> comparedRoutes = new LinkedHashSet<>();
+    private boolean comparingRoutes;
+    private TextView comparisonStatus;
+
+    private record RouteChooser(TextView status, ScrollView scroll, LinearLayout rows) {}
+    private String routeQuery = "";
+    private EditText routeSearch;
+
+    private void installRouteSearch(RouteChooser chooser) {
+        routeSearch = new EditText(this);
+        routeSearch.setSingleLine(true);
+        routeSearch.setHint("Номер автобуса");
+        routeSearch.setTextColor(colors.ink());
+        routeSearch.setHintTextColor(colors.muted());
+        LinearLayout parent = (LinearLayout) chooser.status().getParent();
+        parent.addView(routeSearch, parent.indexOfChild(chooser.status()), new LinearLayout.LayoutParams(-1, -2));
+        routeSearch.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
+            public void onTextChanged(CharSequence value, int start, int before, int count) {
+                routeQuery = value.toString().trim().toLowerCase(java.util.Locale.ROOT);
+                if (choices != null && choosingStop != null) showRouteChoices(chooser);
+            }
+            public void afterTextChanged(android.text.Editable value) {}
+        });
+    }
+
+    private void removeRouteSearch() {
+        if (routeSearch != null) {
+            ((LinearLayout) routeSearch.getParent()).removeView(routeSearch);
+            routeSearch = null;
+        }
+        routeQuery = "";
+    }
+    private record RouteChoice(String number, String direction, Map<Source, Time> times, Instant nearest) {}
+
+    private void showRouteChoices(RouteChooser chooser) {
+        int scroll = chooser.scroll().getScrollY();
+        chooser.rows().removeAllViews();
+        Map<String, Set<String>> destinations = new TreeMap<>(MainActivity::compareRouteNumbers);
+        for (Route candidate : choices) {
+            Set<String> stops = destinations.computeIfAbsent(candidate.number(), key -> new LinkedHashSet<>());
+            if (!candidate.destination().isEmpty()) stops.add(candidate.destination());
+        }
+        Instant now = Instant.now();
+        List<RouteChoice> sorted = new ArrayList<>();
+        for (Map.Entry<String, Set<String>> item : destinations.entrySet()) {
+            String number = item.getKey();
+            Map<Source, Time> times = new EnumMap<>(Source.class);
+            Instant nearest = Instant.MAX;
+            for (Map.Entry<Source, Map<String, Result>> source : choiceForecasts.entrySet()) {
+                Time time = nextArrival(source.getValue().get(number), now);
+                if (time == null) continue;
+                times.put(source.getKey(), time);
+                if (time.at().isBefore(nearest)) nearest = time.at();
+            }
+            sorted.add(new RouteChoice(number, String.join(" / ", item.getValue()), times, nearest));
+        }
+        sorted.sort((left, right) -> {
+            int order = left.nearest().compareTo(right.nearest());
+            return order == 0 ? compareRouteNumbers(left.number(), right.number()) : order;
+        });
+        chooser.status().setText(choiceForecasts.size() == Source.values().length
+                ? "Сначала ближайшие" : "Загружаем прогнозы…");
+        comparisonStatus = comparingRoutes ? chooser.status() : null;
+        renderRouteComparison(Instant.now());
+        if (sorted.size() > 1) {
+            Button compare = button(comparingRoutes ? "Завершить сравнение" : "Сравнить автобусы");
+            compare.setOnClickListener(view -> {
+                comparingRoutes = !comparingRoutes;
+                if (!comparingRoutes) comparedRoutes.clear();
+                showRouteChoices(chooser);
+            });
+            add(chooser.rows(), compare, 2);
+        }
+        if (!routeQuery.isEmpty() && sorted.stream().noneMatch(item -> item.number().toLowerCase(java.util.Locale.ROOT).contains(routeQuery))) {
+            add(chooser.rows(), text("Маршрут не найден на этой остановке", 14, colors.muted(), false), 6);
+        }
+        for (RouteChoice item : sorted) {
+            if (!item.number().toLowerCase(java.util.Locale.ROOT).contains(routeQuery)) continue;
+            boolean current = stop != null && stop.id() == choosingStop.id() && item.number().equals(route);
+            TextView eta = etaView();
+            eta.setText(etaText(item.times(), now));
+            LinearLayout choice = tripTile(item.number(), item.direction(), "", current, eta);
+            choice.setOnClickListener(view -> {
+                if (showBoard) openBoard(choosingStop, item.number(), choices);
+                else selectMapRoute(item.number());
+            });
+            if (comparingRoutes) {
+                LinearLayout compareRow = row();
+                CheckBox check = new CheckBox(this);
+                check.setButtonTintList(ColorStateList.valueOf(colors.accent()));
+                check.setContentDescription("Сравнить автобус № " + item.number());
+                check.setChecked(comparedRoutes.contains(item.number()));
+                check.setOnCheckedChangeListener((view, checked) -> {
+                    if (checked) comparedRoutes.add(item.number());
+                    else comparedRoutes.remove(item.number());
+                    renderRouteComparison(Instant.now());
+                });
+                choice.setOnClickListener(view -> check.toggle());
+                compareRow.addView(check, new LinearLayout.LayoutParams(dp(44), dp(48)));
+                compareRow.addView(choice, new LinearLayout.LayoutParams(0, -2, 1));
+                add(chooser.rows(), compareRow, 5);
+            } else {
+                add(chooser.rows(), choice, 5);
+            }
+        }
+        chooser.scroll().post(() -> chooser.scroll().scrollTo(0, scroll));
+    }
+
+    private void renderRouteComparison(Instant now) {
+        if (comparisonStatus == null || choosingStop == null) return;
+        if (comparedRoutes.size() < 2) {
+            comparisonStatus.setText("Отметьте минимум два маршрута");
+            return;
+        }
+        Map<String, Time> nearest = new HashMap<>();
+        for (String number : comparedRoutes) {
+            for (Map<String, Result> source : choiceForecasts.values()) {
+                Time next = nextArrival(source.get(number), now);
+                Time current = nearest.get(number);
+                if (next != null && (current == null || next.at().isBefore(current.at()))) nearest.put(number, next);
+            }
+        }
+        List<String> ordered = new ArrayList<>(comparedRoutes);
+        ordered.sort((a, b) -> {
+            Time left = nearest.get(a);
+            Time right = nearest.get(b);
+            int order = (left == null ? Instant.MAX : left.at()).compareTo(right == null ? Instant.MAX : right.at());
+            return order == 0 ? compareRouteNumbers(a, b) : order;
+        });
+        StringBuilder summary = new StringBuilder();
+        for (String number : ordered) {
+            if (summary.length() > 0) summary.append(" · ");
+            Time next = nearest.get(number);
+            summary.append("№").append(number).append(" ").append(next == null ? "—" : waitLabel(next, now));
+        }
+        comparisonStatus.setText(summary);
+    }
+
+    private static Time nextArrival(Result result, Instant now) {
+        if (result == null) return null;
+        for (Time time : result.times()) {
+            if (time.at().isAfter(now)) return time;
+        }
+        return null;
+    }
+
+    private TextView etaView() {
+        TextView eta = text("", 12, WHITE, true);
+        eta.setBackground(shape(ETA_PANEL, 8));
+        eta.setPadding(dp(6), dp(4), dp(6), dp(4));
+        return eta;
+    }
+
+    private static CharSequence etaText(Map<Source, Time> times, Instant now) {
+        SpannableStringBuilder label = new SpannableStringBuilder();
+        for (Source source : Source.values()) {
+            if (label.length() > 0) label.append(" · ");
+            label.append(switch (source) {
+                case YANDEX -> "Я: ";
+                case VOLGA -> "Во: ";
+                case BUSTIME -> "Bu: ";
+            });
+            Time time = times.get(source);
+            if (time == null) {
+                label.append("—");
+                continue;
+            }
+            int start = label.length();
+            label.append(waitLabel(time, now));
+            if (time.kind() == Arrivals.Kind.PREDICTION) {
+                label.setSpan(new ForegroundColorSpan(LIVE_TIME), start, label.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        return label;
+    }
+
+    private static int compareRouteNumbers(String left, String right) {
+        if (left.length() != right.length()) return Integer.compare(left.length(), right.length());
+        return left.compareTo(right);
+    }
+
+    private record Sheet(Dialog dialog, LinearLayout surface, LinearLayout body, ScrollView scroll,
+                         LinearLayout footer) {}
+
+    private Sheet sheet(String heading, String subtitle) {
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout surface = panel(colors.card(), 28);
+        surface.setBackground(outlined(colors.card(), 28));
+        surface.setPadding(dp(17), 0, dp(17), dp(13));
+        FrameLayout grip = new FrameLayout(this);
+        grip.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        surface.addView(grip, new LinearLayout.LayoutParams(-1, dp(20)));
+        View handle = new View(this);
+        handle.setBackground(shape(colors.handle(), 3));
+        grip.addView(handle, new FrameLayout.LayoutParams(dp(34), dp(4), Gravity.CENTER));
+        grip.setOnTouchListener(new View.OnTouchListener() {
+            private float startedAt;
+
+            @Override public boolean onTouch(View view, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN -> {
+                        surface.animate().cancel();
+                        surface.setAlpha(1f);
+                        surface.setTranslationY(0f);
+                        startedAt = event.getRawY();
+                    }
+                    case MotionEvent.ACTION_MOVE ->
+                            surface.setTranslationY(Math.max(0f, event.getRawY() - startedAt));
+                    case MotionEvent.ACTION_UP -> {
+                        if (surface.getTranslationY() > dp(55)) dialog.dismiss();
+                        else surface.animate().translationY(0f).setDuration(130L).start();
+                    }
+                    case MotionEvent.ACTION_CANCEL -> surface.animate().translationY(0f).setDuration(130L).start();
+                    default -> { }
+                }
+                return true;
+            }
+        });
+        LinearLayout titleRow = row();
+        add(surface, titleRow, 0);
+        TextView title = text(heading, 24, colors.ink(), true);
+        title.setLetterSpacing(-0.025f);
+        markHeading(title);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, -2, 1);
+        titleParams.setMarginEnd(dp(8));
+        titleRow.addView(title, titleParams);
+        Button close = iconButton(R.drawable.ic_close_panel, "Закрыть", colors.surface(), colors.accent());
+        close.setOnClickListener(view -> dialog.dismiss());
+        titleRow.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        if (!subtitle.isEmpty()) add(surface, text(subtitle, 14, colors.muted(), false), 3);
+
+        ScrollView scroll = cappedScroll(0.54f);
+        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(-1, 0, 1f);
+        scrollParams.topMargin = dp(10);
+        surface.addView(scroll, scrollParams);
+        LinearLayout body = column();
+        scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+        LinearLayout footer = column();
+        footer.setVisibility(View.GONE);
+        add(surface, footer, 10);
+        FrameLayout frame = new FrameLayout(this);
+        frame.setPadding(0, 0, 0, dp(8));
+        frame.addView(surface, new FrameLayout.LayoutParams(-1, -2));
+        dialog.setContentView(frame);
+        dialog.setCanceledOnTouchOutside(true);
+        return new Sheet(dialog, surface, body, scroll, footer);
+    }
+
+    private ScrollView cappedScroll(float fraction) {
+        ScrollView scroll = new ScrollView(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int limit = (int) (getResources().getDisplayMetrics().heightPixels * fraction);
+                if (MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED) {
+                    limit = Math.min(limit, MeasureSpec.getSize(heightSpec));
+                }
+                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST));
+            }
+        };
+        scroll.setScrollBarStyle(View.SCROLLBARS_INSIDE_OVERLAY);
+        return scroll;
+    }
+
+    private void showSheet(Sheet sheet) {
+        Window window = sheet.dialog().getWindow();
+        window.setBackgroundDrawable(new ColorDrawable(android.graphics.Color.TRANSPARENT));
+        window.setGravity(Gravity.BOTTOM);
+        window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        window.setDimAmount(0.29f);
+        int inputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+        if (sheet.surface().findFocus() instanceof EditText) {
+            inputMode |= WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE;
+        }
+        window.setSoftInputMode(inputMode);
+        window.setWindowAnimations(0);
+        sheet.surface().setTranslationY(dp(28));
+        sheet.surface().setAlpha(0f);
+        sheet.dialog().show();
+        int width = Math.min(dp(528), getResources().getDisplayMetrics().widthPixels - dp(20));
+        window.setLayout(width, -2);
+        sheet.surface().animate().translationY(0f).alpha(1f).setDuration(185L).start();
+    }
+
+    private void addSheetAction(Sheet sheet, Button action) {
+        sheet.footer().setVisibility(View.VISIBLE);
+        add(sheet.footer(), action, sheet.footer().getChildCount() == 0 ? 0 : 6);
+    }
+
+    private void showSettingsSheet(String title, String detail, Intent intent) {
+        Sheet sheet = sheet(title, detail);
+        Button settings = button("Открыть настройки", HERO, WHITE);
+        settings.setOnClickListener(view -> {
+            sheet.dialog().dismiss();
+            openLocationSettings(intent);
+        });
+        addSheetAction(sheet, settings);
+        showSheet(sheet);
+    }
+
+    private LinearLayout tripTile(String number, String title, String subtitle, boolean selected) {
+        return tripTile(number, title, subtitle, selected, null);
+    }
+
+    private LinearLayout tripTile(String number, String title, String subtitle, boolean selected, TextView eta) {
+        return tripTile(number, title, subtitle, selected, eta, R.drawable.ic_route_next);
+    }
+
+    private LinearLayout tripTile(String number, String title, String subtitle, boolean selected, TextView eta,
+                                  int endIcon) {
+        LinearLayout tile = row();
+        tile.setPadding(dp(10), dp(9), dp(12), dp(9));
+        tile.setMinimumHeight(dp(64));
+        tile.setBackground(new RippleDrawable(ColorStateList.valueOf(0x22125A48),
+                outlined(selected ? colors.pale() : colors.surface(), 17), null));
+        tile.setFocusable(true);
+        TextView badge = text(number, 20, selected ? WHITE : colors.accent(), true);
+        badge.setGravity(Gravity.CENTER);
+        badge.setPadding(dp(7), dp(4), dp(7), dp(4));
+        badge.setMinWidth(dp(51));
+        badge.setMinHeight(dp(43));
+        badge.setBackground(shape(selected ? HERO : colors.card(), 12));
+        tile.addView(badge, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout labels = column();
+        LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(0, -2, 1);
+        labelParams.setMarginStart(dp(11));
+        labelParams.setMarginEnd(dp(6));
+        tile.addView(labels, labelParams);
+        if (!title.isEmpty()) add(labels, text(title, 16, colors.ink(), true), 0);
+        if (!subtitle.isEmpty()) add(labels, text(subtitle, 13, colors.muted(), false), title.isEmpty() ? 0 : 3);
+        if (eta != null) add(labels, eta, title.isEmpty() ? 0 : 4);
+        android.widget.ImageView arrow = new android.widget.ImageView(this);
+        arrow.setImageResource(endIcon);
+        arrow.setImageTintList(ColorStateList.valueOf(colors.accent()));
+        arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        tile.addView(arrow, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        return tile;
+    }
+
+    private Button favoritesButton() {
+        Button button = iconButton(R.drawable.ic_trip_star, "Избранное", colors.pale(), colors.accent());
+        button.setOnClickListener(view -> showFavorites());
+        return button;
+    }
+
+    private void showFavorites() {
+        Sheet sheet = sheet("Избранное", "");
+        List<Favorites.Entry> saved = favorites.entries();
+        if (showBoard) {
+            Favorites.Entry existing = null;
+            for (Favorites.Entry entry : saved) {
+                if (entry.matches(stop, route)) {
+                    existing = entry;
+                    break;
+                }
+            }
+            Favorites.Entry previous = existing;
+            Button save = button(previous == null ? "Сохранить эту поездку" : "Переименовать эту поездку",
+                    HERO, WHITE);
+            save.setOnClickListener(view -> {
+                sheet.dialog().dismiss();
+                editFavorite(stop, route, previous);
+            });
+            add(sheet.body(), save, 0);
+        }
+        if (saved.isEmpty()) {
+            LinearLayout empty = panel(colors.surface(), 18);
+            add(empty, text("Здесь будут ваши поездки", 16, colors.ink(), true), 0);
+            add(empty, text("Откройте табло нужного автобуса и сохраните поездку через звезду.", 14, colors.muted(), false), 4);
+            add(sheet.body(), empty, 8);
+        }
+        for (Favorites.Entry entry : saved) {
+            LinearLayout line = row();
+            LinearLayout shortcut = tripTile(entry.route(), entry.label(), entry.stop().name(), false);
+            shortcut.setContentDescription(entry.label() + ", " + entry.stop().name() + ", автобус № " + entry.route());
+            shortcut.setOnClickListener(view -> {
+                sheet.dialog().dismiss();
+                openBoard(stops.getOrDefault(entry.stop().id(), entry.stop()), entry.route(), null);
+            });
+            line.addView(shortcut, new LinearLayout.LayoutParams(0, -2, 1));
+            Button remove = iconButton(R.drawable.ic_remove_trip, "Удалить «" + entry.label() + "»", colors.dangerPale(), colors.danger());
+            remove.setOnClickListener(view -> {
+                sheet.dialog().dismiss();
+                confirmRemoveFavorite(entry);
+            });
+            LinearLayout.LayoutParams removeParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+            removeParams.setMarginStart(dp(6));
+            line.addView(remove, removeParams);
+            add(sheet.body(), line, 8);
+        }
+        showSheet(sheet);
+    }
+
+    private void confirmRemoveFavorite(Favorites.Entry entry) {
+        Sheet sheet = sheet("Убрать поездку из избранного?", entry.label());
+        Button remove = button("Убрать из избранного", darkTheme ? 0xFF7F2832 : colors.danger(), WHITE);
+        remove.setOnClickListener(view -> {
+            favorites.remove(entry);
+            favoriteTripsChanged();
+            sheet.dialog().dismiss();
+        });
+        addSheetAction(sheet, remove);
+        Button cancel = button("Оставить поездку");
+        cancel.setOnClickListener(view -> sheet.dialog().dismiss());
+        addSheetAction(sheet, cancel);
+        sheet.dialog().setOnDismissListener(dialog -> {
+            if (!isFinishing() && !isDestroyed()) showFavorites();
+        });
+        showSheet(sheet);
+    }
+
+    private void editFavorite(Stop selected, String number, Favorites.Entry previous) {
+        Sheet sheet = sheet(previous == null ? "Сохранить поездку" : "Переименовать поездку",
+                selected.name() + " · автобус № " + number);
+        TextView inputLabel = text("Название", 14, colors.ink(), true);
+        EditText name = new EditText(this);
+        name.setId(View.generateViewId());
+        inputLabel.setLabelFor(name.getId());
+        add(sheet.body(), inputLabel, 0);
+        name.setSingleLine();
+        name.setHint("Например, Дом");
+        name.setTextSize(16);
+        name.setTextColor(colors.ink());
+        name.setHintTextColor(colors.muted());
+        name.setMinHeight(dp(52));
+        name.setPadding(dp(12), dp(8), dp(12), dp(8));
+        name.setBackground(outlined(colors.surface(), 14));
+        name.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(45)});
+        name.setText(previous == null ? selected.name() : previous.label());
+        name.setSelectAllOnFocus(true);
+        add(sheet.body(), name, 5);
+        Button save = button("Сохранить", HERO, WHITE);
+        addSheetAction(sheet, save);
+        save.setOnClickListener(view -> {
+            String label = name.getText().toString().trim();
+            if (label.isEmpty()) {
+                name.setError("Введите название");
+                return;
+            }
+            favorites.save(new Favorites.Entry(label, selected, number));
+            favoriteTripsChanged();
+            sheet.dialog().dismiss();
+            Toast.makeText(this, "Поездка в избранном", Toast.LENGTH_SHORT).show();
+        });
+        name.setOnEditorActionListener((view, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_DONE) return false;
+            save.performClick();
+            return true;
+        });
+        name.requestFocus();
+        showSheet(sheet);
+    }
+
+    private void openBoard(Stop selected, String number, List<Route> prefetched) {
+        stopLocating();
+        suspendVehicleLayers();
+        closeRoutePanel();
+        if (walkComparison != null) walkComparison.dialog().dismiss();
+        setTrip(selected, number);
+        showBoard = true;
+        expanded.clear();
+        stopTitle.setText(selected.name());
+        routeBadge.setText("№ " + number);
+        routeBadge.setContentDescription("Автобус № " + number + ". Сменить автобус");
+        stopAddress.setText(selected.address());
+        stopAddress.setVisibility(selected.address().isEmpty() ? View.GONE : View.VISIBLE);
+        mapScreen.setVisibility(View.GONE);
+        board.setVisibility(View.VISIBLE);
+        board.scrollTo(0, 0);
+        refresh(prefetched);
+    }
+
+    private void setTrip(Stop selected, String number) {
+        if (stop == null || stop.id() != selected.id() || !number.equals(route)) {
+            results.clear();
+            lastRefresh = 0;
+            routeLineStarted = false;
+            routeLineLoading = false;
+            routeLineRequest++;
+            approximateRoute = false;
+            routePaths = new JSONArray();
+            routeGeometry = null;
+        }
+        stop = selected;
+        route = number;
+        preferences.edit().putLong("platform", selected.id()).putString("routeNumber", number).apply();
+    }
+
+    private void selectMapRoute(String number) {
+        Stop selected = choosingStop;
+        List<Route> loaded = choices;
+        YandexStop yandex = chooserYandex;
+        Map<Source, Result> preview = new EnumMap<>(Source.class);
+        for (Map.Entry<Source, Map<String, Result>> source : choiceForecasts.entrySet()) {
+            Result result = source.getValue().get(number);
+            if (result != null) preview.put(source.getKey(), result);
+        }
+        closeRoutePanel();
+        suspendVehicleLayers();
+        setTrip(selected, number);
+        results.putAll(preview);
+        showMapTrip(loaded, yandex);
+        refreshVehicleLayers();
+    }
+
+    private void showMapTrip(List<Route> prefetched, YandexStop yandex) {
+        if (stop == null || route == null) return;
+        routePanelTitle.setText(stop.name());
+        showPlatformDetail(stop.address());
+        routePanelBack.setVisibility(View.VISIBLE);
+        routeChoices.removeAllViews();
+        mapEta = etaView();
+        LinearLayout summary = tripTile(route, "Подробное табло", "", true, mapEta, R.drawable.ic_list_chevron_up);
+        View.OnClickListener openDetails = view -> openBoard(stop, route, null);
+        summary.setOnClickListener(openDetails);
+        add(routeChoices, summary, 0);
+        routeScroll.scrollTo(0, 0);
+        revealRoutePanel();
+        loadRouteLine(prefetched, yandex);
+        refresh(prefetched);
+    }
+
+    private void showPlatformDetail(String detail) {
+        routePanelDirection.setText(detail);
+        routePanelDirection.setVisibility(detail.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    private void closeRoutePanel() {
+        removeRouteSearch();
+        Sheet sheet = boardRouteSheet;
+        boardRouteSheet = null;
+        boardRouteChooser = null;
+        if (sheet != null) sheet.dialog().dismiss();
+        selectionRequest++;
+        choosingStop = null;
+        comparisonStatus = null;
+        comparingRoutes = false;
+        comparedRoutes.clear();
+        choices = null;
+        chooserYandex = null;
+        choiceForecasts.clear();
+        stopMapArrivals();
+        routePanel.animate().cancel();
+        routePanel.setVisibility(View.GONE);
+        publishRouteLine();
+    }
+
+    private void revealRoutePanel() {
+        if (routePanel.getVisibility() == View.VISIBLE) return;
+        routePanel.setTranslationY(dp(18));
+        routePanel.setAlpha(0f);
+        routePanel.setVisibility(View.VISIBLE);
+        routePanel.animate().translationY(0f).alpha(1f).setDuration(180L).start();
+    }
+
+    private void stopMapArrivals() {
+        if (mapEta == null) return;
+        mapEta = null;
+        queryRequest++;
+        main.removeCallbacks(refreshLater);
+    }
+
+    private record FavoriteLine(RouteGeometry.Plan plan, JSONArray paths, JSONArray tracks) {
+        FavoriteLine(RouteGeometry.Plan plan) {
+            this(plan, encodeRoutePaths(plan.paths()), encodeTracks(plan.tracks()));
+        }
+
+        boolean approximate() { return plan.approximate(); }
+    }
+
+    private void favoriteTripsChanged() {
+        boolean firstSaved = savedTrips.isEmpty();
+        savedTrips = favorites.entries();
+        favoriteLines.clear();
+        if (!showFavoriteRoutes.isChecked()) return;
+        restartFavoriteLayers();
+        if (firstSaved) enableDefaultFavoriteSource();
+    }
+
+    private void enableDefaultFavoriteSource() {
+        if (!savedTrips.isEmpty() && vehicleSwitches.values().stream().noneMatch(CheckBox::isChecked)) {
+            vehicleSwitches.get(Source.VOLGA).setChecked(true);
+        }
+    }
+
+    private void restartFavoriteLayers() {
+        favoriteLineGeneration++;
+        if (loadingFavoriteLines != null) {
+            loadingFavoriteLines.cancel(true);
+            loadingFavoriteLines = null;
+        }
+        favoriteLines.values().removeIf(line -> line.paths().length() == 0);
+        suspendVehicleLayers();
+        fitFavoritesOnLoad = showFavoriteRoutes.isChecked();
+        publishRouteLine();
+        loadFavoriteLines();
+        refreshVehicleLayers();
+    }
+
+    private void loadFavoriteLines() {
+        if (!active || showBoard || !mapReady || !showFavoriteRoutes.isChecked() || loadingFavoriteLines != null) return;
+        Map<String, List<Stop>> missing = favoriteRouteGroups();
+        if (missing.isEmpty()) return;
+        missing.keySet().removeAll(favoriteLines.keySet());
+        if (missing.isEmpty()) {
+            fitFavoriteView();
+            return;
+        }
+        Map<Long, String> knownYandexIds = new HashMap<>(yandexIds);
+        int generation = favoriteLineGeneration;
+        loadingFavoriteLines = favoriteLineWorker.submit(() -> {
+            Map<Long, YandexStop> yandexPages = new HashMap<>();
+            Map<Long, List<Route>> volgaPages = new HashMap<>();
+            for (Map.Entry<String, List<Stop>> target : missing.entrySet()) {
+                if (Thread.currentThread().isInterrupted()) return;
+                String number = target.getKey();
+                FavoriteLine line = loadFavoriteLine(number, target.getValue(), knownYandexIds, yandexPages, volgaPages);
+                main.post(() -> {
+                    if (isDestroyed() || generation != favoriteLineGeneration) return;
+                    favoriteLines.put(number, line);
+                    publishRouteLine();
+                });
+            }
+            main.post(() -> {
+                if (isDestroyed() || generation != favoriteLineGeneration) return;
+                loadingFavoriteLines = null;
+                fitFavoriteView();
+            });
+        });
+    }
+
+    private static FavoriteLine loadFavoriteLine(String number, List<Stop> platforms,
+            Map<Long, String> knownYandexIds, Map<Long, YandexStop> yandexPages, Map<Long, List<Route>> volgaPages) {
+        Map<String, YandexBranch> branches = new LinkedHashMap<>();
+        Set<String> boarding = new LinkedHashSet<>();
+        Map<Long, Route> operator = new LinkedHashMap<>();
+        for (Stop platform : platforms) {
+            if (Thread.currentThread().isInterrupted()) break;
+            long id = platform.id();
+            try {
+                if (!yandexPages.containsKey(id)) {
+                    yandexPages.put(id, null);
+                    yandexPages.put(id, loadYandexStop(platform, knownYandexIds.get(id)));
+                }
+                YandexStop page = yandexPages.get(id);
+                if (page != null) {
+                    YandexLine line = Arrivals.yandexRouteLine(page, number);
+                    for (YandexBranch branch : line.branches()) branches.putIfAbsent(branch.id(), branch);
+                    boarding.addAll(line.boardingIds());
+                }
+            } catch (IOException | JSONException ignored) {
+                // The operator or another saved platform may still have this direction.
+            }
+            try {
+                if (!volgaPages.containsKey(id)) {
+                    volgaPages.put(id, Collections.emptyList());
+                    volgaPages.put(id, Arrivals.volgaRoutes(platform));
+                }
+                for (Route route : volgaPages.get(id)) {
+                    if (Arrivals.sameName(route.number(), number)) operator.putIfAbsent(route.id(), route);
+                }
+            } catch (IOException | JSONException ignored) {
+                // Keep the geometry already loaded for other routes and platforms.
+            }
+        }
+        return new FavoriteLine(RouteGeometry.plan(new YandexLine(new ArrayList<>(branches.values()), boarding),
+                new ArrayList<>(operator.values()), number));
+    }
+
+    private void fitFavoriteView() {
+        if (active && !showBoard && mapReady && showFavoriteRoutes.isChecked() && fitFavoritesOnLoad) {
+            fitFavoritesOnLoad = false;
+            map.evaluateJavascript("fitFavoriteRoutes()", null);
+        }
+    }
+
+    private static YandexStop loadYandexStop(Stop platform, String cachedId) throws IOException, JSONException {
+        return Arrivals.yandexStop(cachedId == null ? Arrivals.findYandexStop(platform) : cachedId);
+    }
+
+    private void loadRouteLine(List<Route> prefetched, YandexStop cachedPage) {
+        publishRouteLine();
+        if (routeLineStarted) return;
+        routeLineStarted = true;
+        routeLineLoading = true;
+        int request = ++routeLineRequest;
+        Stop selected = stop;
+        String number = route;
+        String id = yandexIds.get(selected.id());
+        workers.execute(() -> {
+            YandexLine line = new YandexLine(Collections.emptyList(), Collections.emptySet());
+            try {
+                YandexStop page = cachedPage != null ? cachedPage : loadYandexStop(selected, id);
+                line = Arrivals.yandexRouteLine(page, number);
+            } catch (IOException | JSONException ignored) {
+                // The ordered stops can still provide a schematic line.
+            }
+            List<Route> operator = prefetched;
+            if (operator == null) {
+                try {
+                    operator = Arrivals.volgaRoutes(selected);
+                } catch (IOException | JSONException ignored) {
+                    operator = Collections.emptyList();
+                }
+            }
+            RouteGeometry.Plan plan = RouteGeometry.plan(line, operator, number);
+            main.post(() -> {
+                if (isDestroyed() || request != routeLineRequest) return;
+                routeLineLoading = false;
+                routeGeometry = plan;
+                routePaths = encodeRoutePaths(plan.paths());
+                approximateRoute = plan.approximate();
+                publishRouteLine();
+
+                render();
+            });
+        });
+    }
+
+    private void loadVehicleRoute(long id, String number) {
+        if (isDestroyed() || !mapReady || id <= 0 || number == null) return;
+        Map<String, List<LiveVehicles.Position>> vehicles = vehiclePositions.get(Source.VOLGA);
+        String variant = "v:" + id;
+        if (vehicles == null || vehicles.getOrDefault(number, Collections.emptyList()).stream()
+                .noneMatch(point -> variant.equals(point.variant())) || !vehicleRouteRequests.add(id)) return;
+        List<YandexBranch> branches = new ArrayList<>();
+        if (Arrivals.sameName(number, route == null ? "" : route) && routeGeometry != null) {
+            branches.addAll(routeGeometry.branches());
+        }
+        FavoriteLine favorite = favoriteLines.get(number);
+        if (favorite != null) {
+            for (YandexBranch branch : favorite.plan().branches()) {
+                if (branches.stream().noneMatch(known -> known.id().equals(branch.id()))) branches.add(branch);
+            }
+        }
+        workers.execute(() -> {
+            RouteGeometry.Track track = new RouteGeometry.Track(variant, Collections.emptyList(), true, "", Collections.emptyList());
+            try {
+                Route operator = Arrivals.volgaRoute(id);
+                if (operator != null && Arrivals.sameName(operator.number(), number)) {
+                    track = RouteGeometry.operatorTrack(operator, branches);
+                }
+            } catch (IOException | JSONException ignored) {
+                // An unknown direction must not borrow a different route's shape.
+            }
+            RouteGeometry.Track result = track;
+            main.post(() -> {
+                vehicleRouteRequests.remove(id);
+                if (isDestroyed() || !mapReady) return;
+                map.evaluateJavascript("setVehicleRoute(" + trackJson(result) + ")", null);
+            });
+        });
+    }
+
+    private static JSONArray encodeTracks(List<RouteGeometry.Track> tracks) {
+        JSONArray result = new JSONArray();
+        for (RouteGeometry.Track track : tracks) result.put(trackJson(track));
+        return result;
+    }
+
+    private static JSONArray trackJson(RouteGeometry.Track track) {
+        return new JSONArray().put(track.variant()).put(encodeRoutePaths(track.paths()))
+                .put(track.approximate()).put(track.destination()).put(stopPoints(track.stops()));
+    }
+
+    private static JSONArray encodeRoutePaths(List<List<Coordinate>> paths) {
+        JSONArray segments = new JSONArray();
+        for (List<Coordinate> segment : paths) {
+            JSONArray points = new JSONArray();
+            for (Coordinate point : segment) {
+                try {
+                    points.put(new JSONArray().put(point.lat()).put(point.lng()));
+                } catch (JSONException ignored) {
+                    // Skip a malformed coordinate.
+                }
+            }
+            segments.put(points);
+        }
+        return segments;
+    }
+
+    private static JSONArray stopPoints(List<Coordinate> points) {
+        return encodeRoutePaths(Collections.singletonList(points)).optJSONArray(0);
+    }
+
+    private void publishRouteLine() {
+        if (!mapReady) return;
+        JSONArray overlays = new JSONArray();
+        boolean favoriteReplacesSelectedLine = false;
+        for (Map.Entry<String, List<Stop>> entry : favoriteRouteGroups().entrySet()) {
+            String number = entry.getKey();
+            Stop platform = entry.getValue().get(0);
+            FavoriteLine line = favoriteLines.get(number);
+            boolean sameRoute = route != null && Arrivals.sameName(route, number);
+            boolean hasFavoritePath = line != null && line.paths().length() > 0;
+            boolean useSelectedPath = sameRoute && routePaths.length() > 0
+                    && (!hasFavoritePath || line.approximate() && !approximateRoute);
+            favoriteReplacesSelectedLine |= useSelectedPath || (sameRoute && hasFavoritePath);
+            try {
+                overlays.put(new JSONArray().put(number).put(platform.lat()).put(platform.lng())
+                        .put(useSelectedPath ? routePaths : hasFavoritePath ? line.paths() : new JSONArray())
+                        .put(useSelectedPath ? approximateRoute : !hasFavoritePath || line.approximate())
+                        .put(line == null ? new JSONArray() : line.tracks()));
+            } catch (JSONException ignored) {
+                // Skip an invalid saved platform coordinate.
+            }
+        }
+        Stop highlighted = choosingStop != null ? choosingStop : mapEta != null ? stop : null;
+        boolean showSelectedLine = mapEta != null && !favoriteReplacesSelectedLine;
+        JSONArray tracks = routeGeometry == null ? new JSONArray() : encodeTracks(routeGeometry.tracks());
+        map.evaluateJavascript("setRouteLine(" + routePaths + "," + approximateRoute + ","
+                + (highlighted == null ? "null" : Long.toString(highlighted.id())) + ","
+                + JSONObject.quote(route == null ? "" : route) + "," + showSelectedLine + "," + tracks
+                + "," + (mapEta == null ? "null" : routeGeometry == null ? "[]" : stopPoints(routeGeometry.stops()).toString())
+                + ");setFavoriteRoutes(" + overlays + ");setArrivalFocus(" +
+                (highlighted == null ? "" : highlighted.lat() + "," + highlighted.lng() + ","
+                        + JSONObject.quote(mapEta != null && route != null ? route : ""))
+                + ")", null);
+    }
+
+    private void openMap() {
+        stopLocating();
+        showBoard = false;
+        fitFavoritesOnLoad = false;
+        queryRequest++;
+        main.removeCallbacks(refreshLater);
+        board.setVisibility(View.GONE);
+        mapScreen.setVisibility(View.VISIBLE);
+        if (mapReady) map.post(() -> {
+            map.evaluateJavascript("resizeMap()", null);
+        });
+        showMapTrip(null, null);
+        loadFavoriteLines();
+        refreshVehicleLayers();
+    }
+
+    private void locateOnMap() {
+        locationRequested = true;
+        cameraRevision++;
+        fitFavoritesOnLoad = false;
+        locate(false);
+    }
+
+    private void locate(boolean forWalk) {
+        locateForWalk = forWalk;
+        if (hasLocationPermission()) {
+            startLocating();
+        } else {
+            requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION}, LOCATION_PERMISSION_REQUEST);
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(requestCode, permissions, grants);
+        if (requestCode == NOTIFICATION_PERMISSION_REQUEST) {
+            ArrivalAlert.Target target = pendingAlert;
+            pendingAlert = null;
+            if (target != null && grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) {
+                startAlert(target, pendingAlertMinutes);
+            } else if (target != null) {
+                Toast.makeText(this, "Разрешите уведомления, чтобы получить напоминание.", Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        if (requestCode != LOCATION_PERMISSION_REQUEST || showBoard != locateForWalk) return;
+        if (hasLocationPermission()) {
+            startLocating();
+        } else if (grants.length > 0
+                && !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            showSettingsSheet("Доступ к местоположению", "Разрешите доступ к геопозиции в настройках приложения.",
+                    new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", getPackageName(), null)));
+        } else {
+            Toast.makeText(this, "Для этой кнопки нужен доступ к местоположению.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private boolean hasLocationPermission() {
+        return checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void startLocating() {
+        if (showBoard != locateForWalk || (!mapReady && !locateForWalk) || isDestroyed()) return;
+        stopLocating();
+        locationManager = getSystemService(LocationManager.class);
+        if (locationManager == null) {
+            Toast.makeText(this, "На устройстве недоступна геолокация.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        List<String> providers = new ArrayList<>();
+        boolean precise = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        for (String provider : locationManager.getProviders(true)) {
+            if (LocationManager.NETWORK_PROVIDER.equals(provider) || "fused".equals(provider)
+                    || precise && LocationManager.GPS_PROVIDER.equals(provider)) {
+                providers.add(provider);
+            }
+        }
+        if (providers.isEmpty()) {
+            showSettingsSheet("Включите геолокацию", "Она поможет найти вас на карте.",
+                    new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+            return;
+        }
+
+        for (String provider : providers) {
+            try {
+                keepBetterLocation(locationManager.getLastKnownLocation(provider), precise);
+            } catch (SecurityException | IllegalArgumentException unavailable) {
+                // A provider can disappear or lose permission while the map is open.
+            }
+        }
+        if (canUseLocationNow(bestLocation, precise)) {
+            showLocation(bestLocation);
+            return;
+        }
+
+        locationListener = new LocationListener() {
+            @Override public void onLocationChanged(Location fix) {
+                if (locationListener != this) return;
+                keepBetterLocation(fix, precise);
+                if (canUseLocationNow(bestLocation, precise)) showLocation(bestLocation);
+            }
+            @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
+            @Override public void onProviderEnabled(String provider) {}
+            @Override public void onProviderDisabled(String provider) {}
+        };
+        boolean registered = false;
+        for (String provider : providers) {
+            try {
+                locationManager.requestLocationUpdates(provider, 1_000, 0, locationListener, Looper.getMainLooper());
+                registered = true;
+            } catch (SecurityException | IllegalArgumentException unavailable) {
+                // The remaining providers can still return a fix.
+            }
+        }
+        if (!registered) {
+            locationTimeout.run();
+            return;
+        }
+        Button waiting = locateForWalk ? walkButton : locationButton;
+        waiting.setEnabled(false);
+        if (locateForWalk) waiting.setText("Ищем геопозицию…");
+        else waiting.setContentDescription("Ищем геопозицию");
+        main.postDelayed(locationTimeout, LOCATION_TIMEOUT_MS);
+    }
+
+    private static long locationAge(Location fix) {
+        return SystemClock.elapsedRealtimeNanos() - fix.getElapsedRealtimeNanos();
+    }
+
+    private static boolean usableLocation(Location fix) {
+        if (fix == null || !fix.hasAccuracy()) return false;
+        float accuracy = fix.getAccuracy();
+        long age = locationAge(fix);
+        return Float.isFinite(accuracy) && accuracy > 0 && accuracy <= MAX_LOCATION_ERROR_METERS
+                && age >= 0 && age <= RECENT_FIX_NS
+                && Arrivals.coordinate(fix.getLatitude(), fix.getLongitude()) != null;
+    }
+
+    private void keepBetterLocation(Location fix, boolean precise) {
+        if (!usableLocation(fix)) return;
+        boolean current = canUseLocationNow(fix, precise);
+        boolean previousCurrent = canUseLocationNow(bestLocation, precise);
+        if (current != previousCurrent) {
+            if (current) bestLocation = fix;
+        } else if (!usableLocation(bestLocation) || locationScore(fix) < locationScore(bestLocation)) {
+            bestLocation = fix;
+        }
+    }
+
+    private static double locationScore(Location fix) {
+        return fix.getAccuracy() + locationAge(fix) / 1_000_000_000.0 * 2;
+    }
+
+    private static boolean canUseLocationNow(Location fix, boolean precise) {
+        return usableLocation(fix) && locationAge(fix) <= CURRENT_FIX_NS
+                && (!precise || fix.getAccuracy() <= GOOD_LOCATION_ERROR_METERS);
+    }
+
+    private void finishLocationSearch() {
+        if (usableLocation(bestLocation)) {
+            showLocation(bestLocation);
+            return;
+        }
+        stopLocating();
+        Toast.makeText(this, "Не удалось получить свежую геопозицию. Попробуйте ещё раз.", Toast.LENGTH_LONG).show();
+    }
+
+    private void showLocation(Location fix) {
+        stopLocating();
+        if (locateForWalk && showBoard) {
+            if (fix.getAccuracy() <= 200) calculateWalk(fix, stop, route);
+            else Toast.makeText(this, "Геопозиция слишком приблизительная, чтобы оценить время пешком.",
+                    Toast.LENGTH_LONG).show();
+        } else if (!showBoard && mapReady) {
+            double accuracy = fix.hasAccuracy() ? fix.getAccuracy() : 0;
+            map.evaluateJavascript("showLocation(" + fix.getLatitude() + "," + fix.getLongitude()
+                    + "," + accuracy + ")", null);
+            if (accuracy > 100) {
+                Toast.makeText(this, "Геопозиция приблизительная, точность около " + Math.round(accuracy) + " м.",
+                        Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void stopLocating() {
+        main.removeCallbacks(locationTimeout);
+        bestLocation = null;
+        if (locationListener != null) {
+            locationManager.removeUpdates(locationListener);
+            locationListener = null;
+        }
+        if (locationButton != null) {
+            locationButton.setContentDescription("Моё местоположение");
+            locationButton.setEnabled(mapReady);
+        }
+        if (walkButton != null) {
+            walkButton.setText("Успею?");
+            walkButton.setEnabled(true);
+        }
+    }
+
+    private void calculateWalk(Location from, Stop selected, String number) {
+        Sheet progress = sheet("Успею?", selected.name() + " · автобус № " + number);
+        add(progress.body(), text("Считаем время пешком до остановки…", 16, colors.muted(), false), 0);
+        showSheet(progress);
+        walkingWorker.execute(() -> {
+            WalkingTime.Estimate walk = WalkingTime.toStop(from, selected);
+            main.post(() -> {
+                if (isDestroyed() || !progress.dialog().isShowing()) return;
+                progress.dialog().dismiss();
+                if (showBoard && stop.id() == selected.id() && route.equals(number)) {
+                    showWalkResult(walk, selected, number);
+                }
+            });
+        });
+    }
+
+    private void showWalkResult(WalkingTime.Estimate walk, Stop selected, String number) {
+        Sheet sheet = sheet("Успею?", selected.name() + " · автобус № " + number);
+        long walkMinutes = (walk.seconds() + 59) / 60;
+        LinearLayout estimate = panel(HERO, 19);
+        add(estimate, text(walkMinutes == 0 ? "Вы уже у остановки" : "Пешком ≈ " + walkMinutes + " мин",
+                24, WHITE, true), 0);
+        String detail = walk.meters() < 1_000 ? walk.meters() + " м"
+                : String.format(new Locale("ru"), "%.1f км", walk.meters() / 1_000.0);
+        if (!walk.routed() && walk.seconds() != 0) detail += " · оценка по расстоянию";
+        if (walk.approximateLocation()) detail += " · приблизительная геопозиция";
+        add(estimate, text(detail, 14, ARRIVAL_DETAIL, false), 3);
+        add(sheet.body(), estimate, 0);
+
+        TextView outcome = text("", 19, colors.ink(), true);
+        TextView comparison = text("", 14, colors.muted(), false);
+        add(sheet.body(), outcome, 12);
+        add(sheet.body(), comparison, 3);
+        WalkComparison summary = new WalkComparison(sheet.dialog(), walk.seconds(), outcome, comparison);
+        walkComparison = summary;
+        sheet.dialog().setOnDismissListener(dialog -> {
+            if (walkComparison == summary) walkComparison = null;
+        });
+        renderWalkComparison(Instant.now());
+        if (walk.routed()) {
+            Button credit = button("© OpenStreetMap");
+            credit.setOnClickListener(view -> external(Uri.parse(WalkingTime.COPYRIGHT)));
+            add(sheet.body(), credit, 9);
+            Button report = button("Сообщить об ошибке на карте");
+            report.setOnClickListener(view -> external(Uri.parse(WalkingTime.REPORT_MAP)));
+            add(sheet.body(), report, 5);
+        }
+        showSheet(sheet);
+    }
+
+    private record WalkComparison(Dialog dialog, long walkingSeconds, TextView outcome, TextView source) {}
+
+    private void renderWalkComparison(Instant now) {
+        if (walkComparison == null) return;
+        Time earliest = null;
+        Source provider = null;
+        for (Map.Entry<Source, Result> source : results.entrySet()) {
+            for (Time arrival : source.getValue().times()) {
+                if (arrival.kind() == Arrivals.Kind.PREDICTION && arrival.at().isAfter(now)
+                        && (earliest == null || arrival.at().isBefore(earliest.at()))) {
+                    earliest = arrival;
+                    provider = source.getKey();
+                }
+            }
+        }
+        if (earliest == null) {
+            walkComparison.outcome().setText(pending > 0 ? "Ждём онлайн-прогноз…" : "Нет онлайн-прогноза для сравнения");
+            walkComparison.source().setVisibility(View.GONE);
+        } else {
+            long margin = Duration.between(now, earliest.at()).getSeconds() - walkComparison.walkingSeconds();
+            String outcome = margin >= 60 ? "В запасе ≈ " + margin / 60 + " мин"
+                    : margin >= 0 ? "Запас меньше минуты" : "Автобус может уйти раньше";
+            walkComparison.outcome().setText(outcome);
+            walkComparison.source().setText("Самый ранний прогноз · " + provider.label + " · " + CLOCK.format(earliest.at()));
+            walkComparison.source().setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void chooseAlert() {
+        if (ArrivalAlert.isRunning()) {
+            boolean current = ArrivalAlert.isTracking(stop, route);
+            Sheet sheet = sheet(current ? "Напоминание включено" : "Уже есть напоминание",
+                    current ? stop.name() + " · автобус № " + route
+                            : "Можно получать напоминание об одном автобусе за раз.");
+            if (!current) {
+                Button replace = button("Напоминать об этом автобусе", HERO, WHITE);
+                replace.setOnClickListener(view -> {
+                    sheet.dialog().dismiss();
+                    chooseAlertThreshold();
+                });
+                addSheetAction(sheet, replace);
+            }
+            Button disable = button("Отключить напоминание", colors.dangerPale(), colors.danger());
+            disable.setOnClickListener(view -> {
+                sheet.dialog().dismiss();
+                stopService(new Intent(this, ArrivalAlert.class));
+                main.postDelayed(this::render, 250);
+            });
+            addSheetAction(sheet, disable);
+            showSheet(sheet);
+        } else {
+            chooseAlertThreshold();
+        }
+    }
+
+    private void chooseAlertThreshold() {
+        ArrivalAlert.Target target = new ArrivalAlert.Target(stop, route);
+        Sheet sheet = sheet("Напомнить о прибытии", stop.name() + " · автобус № " + route);
+        add(sheet.body(), text("За сколько минут предупредить?", 15, colors.ink(), true), 0);
+        LinearLayout options = row();
+        add(sheet.body(), options, 8);
+        for (int minutes : new int[]{3, 5, 10}) {
+            Button choice = button("За " + minutes + " мин", minutes == 5 ? HERO : colors.pale(),
+                    minutes == 5 ? WHITE : colors.accent());
+            choice.setOnClickListener(view -> {
+                sheet.dialog().dismiss();
+                if (Build.VERSION.SDK_INT >= 33
+                        && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    pendingAlert = target;
+                    pendingAlertMinutes = minutes;
+                    requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                            NOTIFICATION_PERMISSION_REQUEST);
+                } else {
+                    startAlert(target, minutes);
+                }
+            });
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
+            if (minutes != 3) params.setMarginStart(dp(6));
+            choice.setPadding(dp(4), dp(5), dp(4), dp(5));
+            options.addView(choice, params);
+        }
+        add(sheet.body(), text("Напоминание работает по онлайн-прогнозу до 45 минут.", 13, colors.muted(), false), 9);
+        showSheet(sheet);
+    }
+
+    private void startAlert(ArrivalAlert.Target target, int minutes) {
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (!manager.areNotificationsEnabled()) {
+            Toast.makeText(this, "Включите уведомления для приложения в настройках Android.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            startForegroundService(ArrivalAlert.startIntent(this, target, minutes));
+            main.postDelayed(this::render, 500);
+        } catch (IllegalStateException | SecurityException unavailable) {
+            Toast.makeText(this, "Не удалось запустить напоминание.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void openLocationSettings(Intent intent) {
+        try {
+            startActivity(intent);
+        } catch (ActivityNotFoundException unavailable) {
+            Toast.makeText(this, "Откройте настройки телефона.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override public void onBackPressed() {
+        if (showBoard) openMap();
+        else if (mapEta != null && stop != null) chooseRoute(stop);
+        else if (routePanel.getVisibility() == View.VISIBLE) closeRoutePanel();
+        else super.onBackPressed();
+    }
+
+    private boolean hasArrivalScreen() {
+        return showBoard || mapEta != null;
+    }
+
+    private void refresh(List<Route> prefetched) {
+        if (!hasArrivalScreen() || !active) return;
+        main.removeCallbacks(refreshLater);
+        final int request = ++queryRequest;
+        final Stop selected = stop;
+        final String number = route;
+        final String cachedYandex = yandexIds.get(selected.id());
+        pending = prefetched == null ? 3 : 2;
+        if (prefetched != null) results.put(Source.VOLGA, Arrivals.volga(prefetched, number, Instant.now()));
+        render();
+
+        if (prefetched == null) {
+            workers.execute(() -> {
+                Result result;
+                try {
+                    result = Arrivals.volga(Arrivals.volgaRoutes(selected), number, Instant.now());
+                } catch (IOException | JSONException failure) {
+                    result = Arrivals.unavailable("Не удалось загрузить прогноз");
+                }
+                deliver(request, Source.VOLGA, result, null);
+            });
+        }
+
+        workers.execute(() -> {
+            Result result;
+            String match = cachedYandex;
+            try {
+                if (match == null) match = Arrivals.findYandexStop(selected);
+                result = Arrivals.yandex(match, number, Instant.now());
+            } catch (IOException | JSONException failure) {
+                result = Arrivals.unavailable("Не удалось загрузить карточку остановки");
+            }
+            deliver(request, Source.YANDEX, result, match);
+        });
+
+        workers.execute(() -> {
+            Result result;
+            try {
+                result = bustime.fetch(selected, number);
+            } catch (IOException | JSONException failure) {
+                result = Arrivals.unavailable("Не удалось загрузить прогноз Bustime");
+            }
+            deliver(request, Source.BUSTIME, result, null);
+        });
+    }
+
+    private void deliver(int request, Source source, Result result, String matchedStop) {
+        main.post(() -> {
+            if (isDestroyed() || request != queryRequest || !hasArrivalScreen()) return;
+            if (matchedStop != null && !matchedStop.isEmpty()) yandexIds.put(stop.id(), matchedStop);
+            results.put(source, result);
+            if (--pending == 0) {
+                lastRefresh = System.currentTimeMillis();
+                if (active) main.postDelayed(refreshLater, 60_000);
+            }
+            render();
+        });
+    }
+
+    private void render() {
+        renderRouteComparison(Instant.now());
+        if (!hasArrivalScreen()) return;
+        Instant now = Instant.now();
+        if (!showBoard) {
+            Map<Source, Time> nearest = new EnumMap<>(Source.class);
+            for (Map.Entry<Source, Result> source : results.entrySet()) {
+                Time time = nextArrival(source.getValue(), now);
+                if (time != null) nearest.put(source.getKey(), time);
+            }
+            mapEta.setText(etaText(nearest, now));
+            Time operator = nearest.get(Source.VOLGA);
+            Time yandex = nearest.get(Source.YANDEX);
+            Time direction = operator != null && !operator.direction().isEmpty() ? operator : yandex;
+            showPlatformDetail(direction == null || direction.direction().isEmpty()
+                    ? stop.address() : "В сторону «" + direction.direction() + "»");
+            String status = routeLineLoading ? "Загружаем линию маршрута…"
+                    : routePaths.length() == 0 ? "Линия маршрута недоступна"
+                    : approximateRoute ? "Пунктир — примерный путь по дорогам" : "";
+            routePanelStatus.setText(status);
+            routePanelStatus.setVisibility(status.isEmpty() ? View.GONE : View.VISIBLE);
+            return;
+        }
+        updateInfo.setText(pending > 0 ? "Обновляем…"
+                : lastRefresh == 0 ? "Загружаем табло"
+                : "Обновлено в " + CLOCK.format(Instant.ofEpochMilli(lastRefresh)));
+        refreshButton.setEnabled(pending == 0);
+        alertButton.setText(ArrivalAlert.isTracking(stop, route) ? "Напоминание включено" : "Напомнить");
+        renderWalkComparison(now);
+        for (Source source : Source.values()) {
+            renderSource(source, now);
+        }
+    }
+
+    private void renderSource(Source source, Instant now) {
+        SourceCard card = cards.get(source);
+        Result result = results.get(source);
+        List<Time> upcoming = new ArrayList<>();
+        if (result != null) {
+            for (Time arrival : result.times()) {
+                if (arrival.at().isAfter(now)) {
+                    upcoming.add(arrival);
+                    if (upcoming.size() == MAX_VISIBLE_ARRIVALS) break;
+                }
+            }
+        }
+
+        boolean hasArrivals = !upcoming.isEmpty();
+        boolean hasLater = upcoming.size() > 1;
+        boolean showLater = hasLater && expanded.contains(source);
+        card.status().setVisibility(hasArrivals ? View.GONE : View.VISIBLE);
+        card.arrivals().setVisibility(hasArrivals ? View.VISIBLE : View.GONE);
+        card.toggle().setVisibility(hasLater ? View.VISIBLE : View.GONE);
+
+        if (!hasArrivals) {
+            card.status().setText(result == null ? "Загрузка…" : result.status());
+            return;
+        }
+
+        for (int i = 0; i < card.rows().size(); i++) {
+            ArrivalRow row = card.rows().get(i);
+            boolean visible = i < upcoming.size() && (i == 0 || showLater);
+            row.container().setVisibility(visible ? View.VISIBLE : View.GONE);
+            if (visible) renderArrival(row, upcoming.get(i), now);
+        }
+        if (hasLater) {
+            setButtonIcon(card.toggle(), showLater ? R.drawable.ic_list_chevron_up : R.drawable.ic_list_chevron,
+                    colors.accent());
+            card.toggle().setContentDescription((showLater ? "Свернуть список" : "Показать остальные автобусы")
+                    + ", " + source.label);
+        }
+    }
+
+    private static void renderArrival(ArrivalRow row, Time arrival, Instant now) {
+        row.waiting().setText(waitLabel(arrival, now));
+        row.clock().setText(CLOCK.format(arrival.at()));
+        int color = arrival.kind() == Arrivals.Kind.PREDICTION ? LIVE_TIME : WHITE;
+        row.waiting().setTextColor(color);
+        row.clock().setTextColor(color);
+        row.detail().setText(arrival.kind().label
+                + (arrival.direction().isEmpty() ? "" : " · " + arrival.direction()));
+    }
+
+    private static String waitLabel(Time arrival, Instant now) {
+        long seconds = arrival.at().getEpochSecond() - now.getEpochSecond();
+        long minutes = (seconds + 59) / 60;
+        return seconds < 60 ? "<1 мин" : minutes + " мин";
+    }
+
+    private record SourceCard(TextView status, LinearLayout arrivals, List<ArrivalRow> rows, Button toggle) {}
+    private record ArrivalRow(LinearLayout container, TextView waiting, TextView clock, TextView detail) {}
+
+    private void external(Uri uri) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+        } catch (ActivityNotFoundException ignored) {
+            // Attribution remains visible on the map.
+        }
+    }
+
+    private LinearLayout column() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        return layout;
+    }
+
+    private LinearLayout row() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.HORIZONTAL);
+        layout.setGravity(Gravity.CENTER_VERTICAL);
+        return layout;
+    }
+
+    private LinearLayout panel(int color, int radius) {
+        LinearLayout panel = column();
+        panel.setBackground(shape(color, radius));
+        panel.setPadding(dp(16), dp(14), dp(16), dp(15));
+        return panel;
+    }
+
+    private TextView text(String label, int size, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(label);
+        view.setTextColor(color);
+        view.setTextSize(size);
+        if (bold) view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        return view;
+    }
+
+    private void markHeading(TextView view) {
+        if (Build.VERSION.SDK_INT >= 28) view.setAccessibilityHeading(true);
+    }
+
+    private Button button(String label) {
+        return button(label, colors.pale(), colors.accent());
+    }
+
+    private Button button(String label, int background, int foreground) {
+        Button button = new Button(this, null, android.R.attr.borderlessButtonStyle);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setTextSize(14);
+        button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        button.setTextColor(foreground);
+        button.setMinHeight(dp(48));
+        button.setMinimumWidth(dp(48));
+        button.setPadding(dp(13), dp(7), dp(13), dp(7));
+        int ripple = foreground == WHITE ? 0x26FFFFFF : 0x260A624A;
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(ripple), shape(background, 15), null));
+        return button;
+    }
+
+    private Button iconButton(int icon, String description, int background, int foreground) {
+        Button button = button("", background, foreground);
+        button.setContentDescription(description);
+        setButtonIcon(button, icon, foreground);
+        button.setPadding(dp(14), 0, dp(14), 0);
+        return button;
+    }
+
+    private void setButtonIcon(Button button, int resource, int tint) {
+        setButtonIcon(button, resource, tint, false);
+    }
+
+    private void setButtonIcon(Button button, int resource, int tint, boolean atEnd) {
+        if (Integer.valueOf(resource).equals(button.getTag())) return;
+        Drawable icon = getDrawable(resource).mutate();
+        icon.setTint(tint);
+        button.setCompoundDrawablePadding(dp(6));
+        button.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                atEnd ? null : icon, null, atEnd ? icon : null, null);
+        button.setTag(resource);
+    }
+
+    private GradientDrawable shape(int color, int radius) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color);
+        shape.setCornerRadius(dp(radius));
+        return shape;
+    }
+
+    private GradientDrawable outlined(int color, int radius) {
+        GradientDrawable background = shape(color, radius);
+        background.setStroke(dp(1), colors.border());
+        return background;
+    }
+
+    private void add(LinearLayout parent, View child, int top) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(top);
+        parent.addView(child, params);
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+}

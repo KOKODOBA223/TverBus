@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">Автобусы Твери</string>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#126449</item>
+        <item name="android:windowBackground">#F8F8F2</item>
+        <item name="android:statusBarColor">#F8F8F2</item>
+        <item name="android:navigationBarColor">#F8F8F2</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+    <style name="AppThemeDark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#8DE1B7</item>
+        <item name="android:windowBackground">#111915</item>
+        <item name="android:statusBarColor">#111915</item>
+        <item name="android:navigationBarColor">#111915</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>
