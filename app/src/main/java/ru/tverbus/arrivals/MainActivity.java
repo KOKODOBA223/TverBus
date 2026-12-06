@@ -105,8 +105,10 @@ public final class MainActivity extends Activity {
     private static final int LOCATION_PERMISSION_REQUEST = 41;
     private static final int NOTIFICATION_PERMISSION_REQUEST = 42;
     private static final long LOCATION_TIMEOUT_MS = 24_000;
-    private static final long RECENT_FIX_NS = 30_000_000_000L;
-    private static final long CURRENT_FIX_NS = 10_000_000_000L;
+    private static final long LOCATION_GPS_WAIT_MS = 5_000;
+    private static final long LOCATION_CACHE_AGE_NS = 4_000_000_000L;
+    private static final long LOCATION_EARLY_FIX_AGE_NS = 8_000_000_000L;
+    private static final long LOCATION_FALLBACK_AGE_NS = 15_000_000_000L;
     private static final float MAX_LOCATION_ERROR_METERS = 2_500;
     private static final float GOOD_LOCATION_ERROR_METERS = 40;
     private static final long VEHICLE_REFRESH_MS = 30_000;
@@ -139,6 +141,7 @@ public final class MainActivity extends Activity {
     private final Runnable refreshLater = () -> refresh(null);
     private final Runnable refreshVehiclesLater = this::refreshVehicleLayers;
     private final Runnable locationTimeout = this::finishLocationSearch;
+    private final Runnable locationGpsWait = this::acceptLocationIfReady;
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
             render();
@@ -149,6 +152,8 @@ public final class MainActivity extends Activity {
     private SharedPreferences preferences;
     private Palette colors;
     private boolean darkTheme;
+    private float layoutScale = 1f;
+    private boolean compactMapToolbar;
     private boolean themeRecreating;
     private final Runnable themeCheck = this::refreshTheme;
     private String mapPageUrl;
@@ -221,6 +226,9 @@ public final class MainActivity extends Activity {
     private LocationManager locationManager;
     private LocationListener locationListener;
     private Location bestLocation;
+    private long locationSearchStartedNs;
+    private long preferGpsUntilMs;
+    private boolean preciseLocationAllowed;
 
     @Override protected void onCreate(Bundle state) {
         preferences = getSharedPreferences("tver_bus", MODE_PRIVATE);
@@ -229,6 +237,10 @@ public final class MainActivity extends Activity {
         mapPageUrl = MAP_URL + (darkTheme ? "?theme=dark" : "");
         if (darkTheme) setTheme(R.style.AppThemeDark);
         super.onCreate(state);
+        Configuration window = getResources().getConfiguration();
+        layoutScale = Math.max(0.85f, Math.min(1f, Math.min(window.screenWidthDp / 380f,
+                window.screenHeightDp / 600f)));
+        compactMapToolbar = window.screenWidthDp < 360 * Math.max(1f, window.fontScale);
         if (state != null) {
             savedMapCamera = state.getString("mapCamera");
             restoringMapCamera = savedMapCamera != null;
@@ -327,26 +339,36 @@ public final class MainActivity extends Activity {
         add(mapScreen, heading, 0);
         LinearLayout titleBar = row();
         add(heading, titleBar, 0);
-        Button layers = button("Настройки");
+        Button layers = compactMapToolbar
+                ? iconButton(R.drawable.ic_map_settings, "Открыть настройки", colors.pale(), colors.accent())
+                : button("Настройки");
         layers.setContentDescription("Открыть настройки");
-        titleBar.addView(layers, new LinearLayout.LayoutParams(-2, -2));
-        citySearchButton = button("Поиск");
+        layers.setTooltipText("Настройки");
+        int actionWidth = compactMapToolbar ? touchSize() : -2;
+        titleBar.addView(layers, new LinearLayout.LayoutParams(actionWidth, -2));
+        citySearchButton = compactMapToolbar
+                ? iconButton(R.drawable.ic_map_search, "Поиск автобуса", colors.pale(), colors.accent())
+                : button("Поиск");
+        citySearchButton.setTooltipText("Поиск автобуса");
         citySearchButton.setEnabled(false);
         citySearchButton.setOnClickListener(view -> searchCityRoute());
-        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(-2, -2);
+        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(actionWidth, -2);
         searchParams.setMarginStart(dp(4));
         titleBar.addView(citySearchButton, searchParams);
-        titleBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        FrameLayout favoriteRoutesSlot = new FrameLayout(this);
+        titleBar.addView(favoriteRoutesSlot, new LinearLayout.LayoutParams(0, -2, 1));
         showFavoriteRoutes = new CheckBox(this);
         showFavoriteRoutes.setText("Избранные\nмаршруты");
         showFavoriteRoutes.setContentDescription("Отображать избранные маршруты");
+        showFavoriteRoutes.setTooltipText("Отображать избранные маршруты");
         showFavoriteRoutes.setTextColor(colors.ink());
-        showFavoriteRoutes.setTextSize(12);
+        showFavoriteRoutes.setTextSize(textSize(12));
         showFavoriteRoutes.setButtonTintList(ColorStateList.valueOf(colors.accent()));
-        showFavoriteRoutes.setMinHeight(dp(48));
+        showFavoriteRoutes.setMinHeight(touchSize());
         showFavoriteRoutes.setPadding(dp(2), 0, dp(7), 0);
         showFavoriteRoutes.setChecked(preferences.getBoolean("map_favorite_routes", false));
-        titleBar.addView(showFavoriteRoutes, new LinearLayout.LayoutParams(-2, -2));
+        favoriteRoutesSlot.addView(showFavoriteRoutes,
+                new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL));
         showFavoriteRoutes.setOnCheckedChangeListener((view, checked) -> {
             preferences.edit().putBoolean("map_favorite_routes", checked).apply();
             restartFavoriteLayers();
@@ -357,7 +379,7 @@ public final class MainActivity extends Activity {
                 }
             }
         });
-        titleBar.addView(favoritesButton(), new LinearLayout.LayoutParams(dp(48), dp(48)));
+        titleBar.addView(favoritesButton(), new LinearLayout.LayoutParams(touchSize(), touchSize()));
         Button theme = button(themeButtonLabel());
         theme.setOnClickListener(view -> chooseTheme(theme));
         LinearLayout vehicleControls = column();
@@ -387,8 +409,7 @@ public final class MainActivity extends Activity {
             citySearchRequest++;
             citySearchRoute = null;
             citySearchStops = null;
-            citySearchButton.setEnabled(true);
-            citySearchButton.setText("Поиск");
+            setCitySearchBusy(false);
             clearCitySearch.setVisibility(View.GONE);
             publishCitySearch(false);
         });
@@ -461,7 +482,7 @@ public final class MainActivity extends Activity {
             }
         });
         mapFrame.addView(map, new FrameLayout.LayoutParams(-1, -1));
-        FrameLayout.LayoutParams locationParams = new FrameLayout.LayoutParams(dp(48), dp(48),
+        FrameLayout.LayoutParams locationParams = new FrameLayout.LayoutParams(touchSize(), touchSize(),
                 Gravity.TOP | Gravity.START);
         locationParams.setMargins(dp(12), dp(12), dp(12), dp(10));
         mapFrame.addView(locationButton, locationParams);
@@ -516,7 +537,7 @@ public final class MainActivity extends Activity {
                 colors.pale(), colors.accent());
         routePanelBack.setVisibility(View.GONE);
         routePanelBack.setOnClickListener(view -> chooseRoute(stop));
-        LinearLayout.LayoutParams backParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+        LinearLayout.LayoutParams backParams = new LinearLayout.LayoutParams(touchSize(), touchSize());
         backParams.setMarginEnd(dp(8));
         header.addView(routePanelBack, backParams);
         routePanelTitle = text("", 19, colors.ink(), true);
@@ -525,7 +546,7 @@ public final class MainActivity extends Activity {
         header.addView(routePanelTitle, new LinearLayout.LayoutParams(0, -2, 1));
         Button close = iconButton(R.drawable.ic_close_panel, "Закрыть панель маршрута", colors.pale(), colors.accent());
         close.setOnClickListener(view -> closeRoutePanel());
-        header.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        header.addView(close, new LinearLayout.LayoutParams(touchSize(), touchSize()));
         add(routePanel, header, 0);
         routePanelDirection = text("", 13, colors.muted(), false);
         routePanelDirection.setVisibility(View.GONE);
@@ -552,7 +573,7 @@ public final class MainActivity extends Activity {
             CheckBox toggle = new CheckBox(this);
             toggle.setText(source == Source.YANDEX ? "Яндекс" : source.label);
             toggle.setTextColor(colors.ink());
-            toggle.setTextSize(13);
+            toggle.setTextSize(textSize(13));
             toggle.setGravity(Gravity.CENTER_VERTICAL);
             toggle.setMinimumHeight(dp(46));
             int color = sourceColor(source);
@@ -865,14 +886,13 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams updateParams = new LinearLayout.LayoutParams(0, -2, 1);
         updateParams.setMargins(dp(8), 0, dp(8), 0);
         toolbar.addView(updateInfo, updateParams);
-        LinearLayout.LayoutParams savedParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+        LinearLayout.LayoutParams savedParams = new LinearLayout.LayoutParams(touchSize(), touchSize());
         savedParams.setMarginEnd(dp(6));
         toolbar.addView(favoritesButton(), savedParams);
-        refreshButton = button("");
-        setButtonIcon(refreshButton, R.drawable.ic_refresh_board, colors.accent());
-        refreshButton.setContentDescription("Обновить прогнозы");
+        refreshButton = iconButton(R.drawable.ic_refresh_board, "Обновить прогнозы",
+                colors.pale(), colors.accent());
         refreshButton.setOnClickListener(view -> refresh(null));
-        toolbar.addView(refreshButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        toolbar.addView(refreshButton, new LinearLayout.LayoutParams(touchSize(), touchSize()));
 
         LinearLayout tripHeader = row();
         add(content, tripHeader, 10);
@@ -931,7 +951,7 @@ public final class MainActivity extends Activity {
             if (!expanded.remove(source)) expanded.add(source);
             renderSource(source, Instant.now());
         });
-        heading.addView(toggle, new LinearLayout.LayoutParams(dp(48), dp(44)));
+        heading.addView(toggle, new LinearLayout.LayoutParams(touchSize(), touchSize()));
         TextView status = text("", 14, colors.muted(), false);
         add(card, status, 7);
 
@@ -1135,10 +1155,16 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void setCitySearchBusy(boolean busy) {
+        citySearchButton.setEnabled(!busy);
+        citySearchButton.setContentDescription(busy ? "Ищем автобус" : "Поиск автобуса");
+        citySearchButton.setAlpha(busy ? 0.6f : 1f);
+        if (!compactMapToolbar) citySearchButton.setText(busy ? "Ищем…" : "Поиск");
+    }
+
     private void findCityRoute(String number) {
         int request = ++citySearchRequest;
-        citySearchButton.setEnabled(false);
-        citySearchButton.setText("Ищем…");
+        setCitySearchBusy(true);
         workers.execute(() -> {
             Set<Long> matches = null;
             try {
@@ -1149,8 +1175,7 @@ public final class MainActivity extends Activity {
             Set<Long> result = matches;
             main.post(() -> {
                 if (isDestroyed() || request != citySearchRequest) return;
-                citySearchButton.setText("Поиск");
-                citySearchButton.setEnabled(true);
+                setCitySearchBusy(false);
                 if (result == null) {
                     Toast.makeText(this, "Не удалось загрузить маршрут. Попробуйте ещё раз.", Toast.LENGTH_SHORT).show();
                     return;
@@ -1475,7 +1500,7 @@ public final class MainActivity extends Activity {
                     renderRouteComparison(Instant.now());
                 });
                 choice.setOnClickListener(view -> check.toggle());
-                compareRow.addView(check, new LinearLayout.LayoutParams(dp(44), dp(48)));
+                compareRow.addView(check, new LinearLayout.LayoutParams(touchSize(), touchSize()));
                 compareRow.addView(choice, new LinearLayout.LayoutParams(0, -2, 1));
                 add(chooser.rows(), compareRow, 5);
             } else {
@@ -1606,7 +1631,7 @@ public final class MainActivity extends Activity {
         titleRow.addView(title, titleParams);
         Button close = iconButton(R.drawable.ic_close_panel, "Закрыть", colors.surface(), colors.accent());
         close.setOnClickListener(view -> dialog.dismiss());
-        titleRow.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        titleRow.addView(close, new LinearLayout.LayoutParams(touchSize(), touchSize()));
         if (!subtitle.isEmpty()) add(surface, text(subtitle, 14, colors.muted(), false), 3);
 
         ScrollView scroll = cappedScroll(0.54f);
@@ -1761,7 +1786,7 @@ public final class MainActivity extends Activity {
                 sheet.dialog().dismiss();
                 confirmRemoveFavorite(entry);
             });
-            LinearLayout.LayoutParams removeParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+            LinearLayout.LayoutParams removeParams = new LinearLayout.LayoutParams(touchSize(), touchSize());
             removeParams.setMarginStart(dp(6));
             line.addView(remove, removeParams);
             add(sheet.body(), line, 8);
@@ -1797,7 +1822,7 @@ public final class MainActivity extends Activity {
         add(sheet.body(), inputLabel, 0);
         name.setSingleLine();
         name.setHint("Например, Дом");
-        name.setTextSize(16);
+        name.setTextSize(textSize(16));
         name.setTextColor(colors.ink());
         name.setHintTextColor(colors.muted());
         name.setMinHeight(dp(52));
@@ -2267,10 +2292,12 @@ public final class MainActivity extends Activity {
             return;
         }
         List<String> providers = new ArrayList<>();
-        boolean precise = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        preciseLocationAllowed = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+        locationSearchStartedNs = SystemClock.elapsedRealtimeNanos();
         for (String provider : locationManager.getProviders(true)) {
             if (LocationManager.NETWORK_PROVIDER.equals(provider) || "fused".equals(provider)
-                    || precise && LocationManager.GPS_PROVIDER.equals(provider)) {
+                    || (preciseLocationAllowed && LocationManager.GPS_PROVIDER.equals(provider))) {
                 providers.add(provider);
             }
         }
@@ -2280,23 +2307,19 @@ public final class MainActivity extends Activity {
             return;
         }
 
+        if (!locateForWalk) map.evaluateJavascript("clearLocation()", null);
         for (String provider : providers) {
             try {
-                keepBetterLocation(locationManager.getLastKnownLocation(provider), precise);
+                keepBetterLocation(locationManager.getLastKnownLocation(provider));
             } catch (SecurityException | IllegalArgumentException unavailable) {
                 // A provider can disappear or lose permission while the map is open.
             }
         }
-        if (canUseLocationNow(bestLocation, precise)) {
-            showLocation(bestLocation);
-            return;
-        }
-
         locationListener = new LocationListener() {
             @Override public void onLocationChanged(Location fix) {
                 if (locationListener != this) return;
-                keepBetterLocation(fix, precise);
-                if (canUseLocationNow(bestLocation, precise)) showLocation(bestLocation);
+                keepBetterLocation(fix);
+                acceptLocationIfReady();
             }
             @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
             @Override public void onProviderEnabled(String provider) {}
@@ -2307,6 +2330,10 @@ public final class MainActivity extends Activity {
             try {
                 locationManager.requestLocationUpdates(provider, 1_000, 0, locationListener, Looper.getMainLooper());
                 registered = true;
+                if (LocationManager.GPS_PROVIDER.equals(provider)) {
+                    preferGpsUntilMs = SystemClock.uptimeMillis() + LOCATION_GPS_WAIT_MS;
+                    main.postAtTime(locationGpsWait, preferGpsUntilMs);
+                }
             } catch (SecurityException | IllegalArgumentException unavailable) {
                 // The remaining providers can still return a fix.
             }
@@ -2318,41 +2345,47 @@ public final class MainActivity extends Activity {
         Button waiting = locateForWalk ? walkButton : locationButton;
         waiting.setEnabled(false);
         if (locateForWalk) waiting.setText("Ищем геопозицию…");
-        else waiting.setContentDescription("Ищем геопозицию");
+        else {
+            waiting.setContentDescription("Ищем геопозицию");
+            waiting.setAlpha(0.55f);
+        }
         main.postDelayed(locationTimeout, LOCATION_TIMEOUT_MS);
+        acceptLocationIfReady();
     }
 
     private static long locationAge(Location fix) {
         return SystemClock.elapsedRealtimeNanos() - fix.getElapsedRealtimeNanos();
     }
 
-    private static boolean usableLocation(Location fix) {
+    private boolean usableLocation(Location fix) {
         if (fix == null || !fix.hasAccuracy()) return false;
         float accuracy = fix.getAccuracy();
         long age = locationAge(fix);
         return Float.isFinite(accuracy) && accuracy > 0 && accuracy <= MAX_LOCATION_ERROR_METERS
-                && age >= 0 && age <= RECENT_FIX_NS
+                && age >= 0 && age <= LOCATION_FALLBACK_AGE_NS
+                && fix.getElapsedRealtimeNanos() >= locationSearchStartedNs - LOCATION_CACHE_AGE_NS
                 && Arrivals.coordinate(fix.getLatitude(), fix.getLongitude()) != null;
     }
 
-    private void keepBetterLocation(Location fix, boolean precise) {
-        if (!usableLocation(fix)) return;
-        boolean current = canUseLocationNow(fix, precise);
-        boolean previousCurrent = canUseLocationNow(bestLocation, precise);
-        if (current != previousCurrent) {
-            if (current) bestLocation = fix;
-        } else if (!usableLocation(bestLocation) || locationScore(fix) < locationScore(bestLocation)) {
+    private void keepBetterLocation(Location fix) {
+        if (usableLocation(fix)
+                && (!usableLocation(bestLocation) || locationScore(fix) < locationScore(bestLocation))) {
             bestLocation = fix;
         }
     }
 
     private static double locationScore(Location fix) {
-        return fix.getAccuracy() + locationAge(fix) / 1_000_000_000.0 * 2;
+        return fix.getAccuracy() + locationAge(fix) / 1_000_000_000.0 * 4;
     }
 
-    private static boolean canUseLocationNow(Location fix, boolean precise) {
-        return usableLocation(fix) && locationAge(fix) <= CURRENT_FIX_NS
-                && (!precise || fix.getAccuracy() <= GOOD_LOCATION_ERROR_METERS);
+    private void acceptLocationIfReady() {
+        if (locationListener == null || !usableLocation(bestLocation)) return;
+        if (locationAge(bestLocation) > LOCATION_EARLY_FIX_AGE_NS) return;
+        if ((preciseLocationAllowed || locateForWalk)
+                && bestLocation.getAccuracy() > GOOD_LOCATION_ERROR_METERS) return;
+        if (SystemClock.uptimeMillis() < preferGpsUntilMs
+                && !LocationManager.GPS_PROVIDER.equals(bestLocation.getProvider())) return;
+        showLocation(bestLocation);
     }
 
     private void finishLocationSearch() {
@@ -2361,7 +2394,10 @@ public final class MainActivity extends Activity {
             return;
         }
         stopLocating();
-        Toast.makeText(this, "Не удалось получить свежую геопозицию. Попробуйте ещё раз.", Toast.LENGTH_LONG).show();
+        Toast.makeText(this, preciseLocationAllowed
+                        ? "Не удалось получить свежую геопозицию. Попробуйте ещё раз."
+                        : "Не удалось определить геопозицию. Проверьте доступ к точному местоположению.",
+                Toast.LENGTH_LONG).show();
     }
 
     private void showLocation(Location fix) {
@@ -2371,10 +2407,11 @@ public final class MainActivity extends Activity {
             else Toast.makeText(this, "Геопозиция слишком приблизительная, чтобы оценить время пешком.",
                     Toast.LENGTH_LONG).show();
         } else if (!showBoard && mapReady) {
-            double accuracy = fix.hasAccuracy() ? fix.getAccuracy() : 0;
+            float accuracy = fix.getAccuracy();
+            boolean approximate = !preciseLocationAllowed || accuracy > 100;
             map.evaluateJavascript("showLocation(" + fix.getLatitude() + "," + fix.getLongitude()
-                    + "," + accuracy + ")", null);
-            if (accuracy > 100) {
+                    + "," + accuracy + "," + approximate + ")", null);
+            if (approximate) {
                 Toast.makeText(this, "Геопозиция приблизительная, точность около " + Math.round(accuracy) + " м.",
                         Toast.LENGTH_LONG).show();
             }
@@ -2383,13 +2420,21 @@ public final class MainActivity extends Activity {
 
     private void stopLocating() {
         main.removeCallbacks(locationTimeout);
+        main.removeCallbacks(locationGpsWait);
         bestLocation = null;
+        preferGpsUntilMs = 0;
         if (locationListener != null) {
-            locationManager.removeUpdates(locationListener);
+            LocationListener listener = locationListener;
             locationListener = null;
+            try {
+                locationManager.removeUpdates(listener);
+            } catch (SecurityException revoked) {
+                // The permission can be revoked while a search is running.
+            }
         }
         if (locationButton != null) {
             locationButton.setContentDescription("Моё местоположение");
+            locationButton.setAlpha(1f);
             locationButton.setEnabled(mapReady);
         }
         if (walkButton != null) {
@@ -2749,7 +2794,7 @@ public final class MainActivity extends Activity {
         TextView view = new TextView(this);
         view.setText(label);
         view.setTextColor(color);
-        view.setTextSize(size);
+        view.setTextSize(textSize(size));
         if (bold) view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         return view;
     }
@@ -2766,11 +2811,11 @@ public final class MainActivity extends Activity {
         Button button = new Button(this, null, android.R.attr.borderlessButtonStyle);
         button.setText(label);
         button.setAllCaps(false);
-        button.setTextSize(14);
+        button.setTextSize(textSize(14));
         button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         button.setTextColor(foreground);
-        button.setMinHeight(dp(48));
-        button.setMinimumWidth(dp(48));
+        button.setMinHeight(touchSize());
+        button.setMinimumWidth(touchSize());
         button.setPadding(dp(13), dp(7), dp(13), dp(7));
         int ripple = foreground == WHITE ? 0x26FFFFFF : 0x260A624A;
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(ripple), shape(background, 15), null));
@@ -2781,7 +2826,9 @@ public final class MainActivity extends Activity {
         Button button = button("", background, foreground);
         button.setContentDescription(description);
         setButtonIcon(button, icon, foreground);
-        button.setPadding(dp(14), 0, dp(14), 0);
+        Drawable drawable = button.getCompoundDrawablesRelative()[0];
+        int horizontalPadding = Math.max(0, (touchSize() - drawable.getBounds().width()) / 2);
+        button.setPadding(horizontalPadding, 0, horizontalPadding, 0);
         return button;
     }
 
@@ -2794,8 +2841,9 @@ public final class MainActivity extends Activity {
         Drawable icon = getDrawable(resource).mutate();
         icon.setTint(tint);
         button.setCompoundDrawablePadding(dp(6));
-        button.setCompoundDrawablesRelativeWithIntrinsicBounds(
-                atEnd ? null : icon, null, atEnd ? icon : null, null);
+        icon.setBounds(0, 0, Math.round(icon.getIntrinsicWidth() * layoutScale),
+                Math.round(icon.getIntrinsicHeight() * layoutScale));
+        button.setCompoundDrawablesRelative(atEnd ? null : icon, null, atEnd ? icon : null, null);
         button.setTag(resource);
     }
 
@@ -2818,7 +2866,15 @@ public final class MainActivity extends Activity {
         parent.addView(child, params);
     }
 
+    private float textSize(int size) {
+        return Math.max(Math.min(size, 12), size * layoutScale);
+    }
+
+    private int touchSize() {
+        return Math.round(48 * getResources().getDisplayMetrics().density);
+    }
+
     private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
+        return Math.round(value * layoutScale * getResources().getDisplayMetrics().density);
     }
 }

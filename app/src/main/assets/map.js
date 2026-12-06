@@ -579,7 +579,8 @@ function createBus(entry, source, sample) {
         title.addEventListener('contextmenu', event => { event.preventDefault(); copyDetails(); });
         popup.append(title, provider, bus.destination, bus.freshness, copy);
         refreshBusIndicators();
-        const card = L.popup({offset: [0, -17], className: 'bus-popup', autoPanPadding: [18, 24]})
+        const maxWidth = Math.max(120, Math.min(300, map.getSize().x - 90));
+        const card = L.popup({offset: [0, -17], className: 'bus-popup', maxWidth, autoPanPadding: [12, 20]})
             .setLatLng(marker.getLatLng()).setContent(popup);
         card.bus = bus;
         card.openOn(map);
@@ -627,7 +628,7 @@ window.setVehicles = function (source, routes) {
     refreshBusIndicators();
 };
 
-function drawLocation(lat, lng, accuracy) {
+function drawLocation(lat, lng, accuracy, approximate) {
     const point = L.latLng(lat, lng);
     locationLayer.clearLayers();
     if (accuracy > 0) {
@@ -635,11 +636,13 @@ function drawLocation(lat, lng, accuracy) {
             pane: 'userLocation',
             radius: accuracy,
             color: '#1762C4',
-            weight: 1,
+            weight: approximate ? 2 : 1,
+            dashArray: approximate ? '5 5' : null,
             fillOpacity: 0.14,
             interactive: false
         }).addTo(locationLayer);
     }
+    if (approximate) return point;
     L.circleMarker(point, {
         pane: 'userLocation',
         radius: 8,
@@ -652,12 +655,17 @@ function drawLocation(lat, lng, accuracy) {
     return point;
 }
 
-window.showLocation = function (lat, lng, accuracy) {
-    currentLocation = [lat, lng, accuracy];
-    const point = drawLocation(lat, lng, accuracy);
+window.clearLocation = function () {
+    currentLocation = undefined;
+    locationLayer.clearLayers();
+};
+
+window.showLocation = function (lat, lng, accuracy, approximate) {
+    currentLocation = {lat, lng, accuracy, approximate, shownAt: Date.now()};
+    const point = drawLocation(lat, lng, accuracy, approximate);
     map.setMaxBounds(tverBounds.contains(point) ? tverBounds : null);
-    const fittedZoom = accuracy > 0 ? map.getBoundsZoom(point.toBounds(accuracy * 2.8)) : 16;
-    const maxZoom = accuracy > 100 ? 15 : 17;
+    const fittedZoom = map.getBoundsZoom(point.toBounds(accuracy * 2.8), false, L.point(48, 48));
+    const maxZoom = approximate ? 15 : 17;
     map.setView(point, Math.max(11, Math.min(maxZoom, fittedZoom)));
 };
 
@@ -671,8 +679,10 @@ window.restoreMapCamera = function (state) {
     const center = L.latLng(state.lat, state.lng);
     map.setMaxBounds(tverBounds.contains(center) ? tverBounds : null);
     map.setView(center, state.zoom);
-    if (Array.isArray(state.location) && state.location.length === 3 && state.location.every(Number.isFinite)) {
-        currentLocation = state.location;
-        drawLocation(...currentLocation);
+    const location = state.location;
+    if (location && [location.lat, location.lng, location.accuracy, location.shownAt].every(Number.isFinite)
+        && Date.now() - location.shownAt >= 0 && Date.now() - location.shownAt <= 15_000) {
+        currentLocation = location;
+        drawLocation(location.lat, location.lng, location.accuracy, location.approximate);
     }
 };

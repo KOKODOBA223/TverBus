@@ -213,3 +213,13 @@ html, body, #map { margin: 0; width: 100%; height: 100%; background: #e6f0e9; }
 .stops-compact .stop-marker:not(.stop-marker--selected) > span { transform: scale(.72); }
 .stop-marker.stop-marker--selected > span { background: #ac4b19; --stop-color: #ac4b19; }
 .stop-marker:focus-visible > span { outline: 2px solid #ffc46c; outline-offset: 2px; }
+
+@media (max-width: 340px), (max-height: 420px) {
+    .leaflet-control-zoom.leaflet-bar { border-radius: 10px; }
+    .leaflet-control-zoom.leaflet-bar a { width: 40px; height: 40px; line-height: 40px; }
+    .leaflet-tooltip { padding: 4px 6px; font-size: 13px; }
+    .bus-popup .leaflet-popup-content { margin: 8px 40px 8px 8px; }
+    .bus-info strong { font-size: 14px; }
+    .bus-info span { font-size: 12px; }
+    .bus-info strong, .bus-info span { white-space: normal; overflow-wrap: anywhere; }
+}
