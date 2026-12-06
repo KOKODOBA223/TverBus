@@ -31,7 +31,8 @@ map.createPane('routeLine').style.zIndex = 390;
 const routeLine = L.featureGroup().addTo(map);
 map.createPane('vehicleRoute').style.zIndex = 392;
 const vehicleRoute = L.featureGroup().addTo(map);
-map.createPane('userLocation').style.zIndex = 450;
+map.createPane('userLocation').style.zIndex = 625;
+const locationIcon = L.divIcon({className: 'user-location-dot', iconSize: [20, 20], iconAnchor: [10, 10]});
 const locationLayer = L.layerGroup().addTo(map);
 const vehicleLayers = new Map([
     ['YANDEX', {label: 'Яндекс Карты', layer: L.layerGroup().addTo(map), markers: []}],
@@ -643,14 +644,8 @@ function drawLocation(lat, lng, accuracy, approximate) {
         }).addTo(locationLayer);
     }
     if (approximate) return point;
-    L.circleMarker(point, {
-        pane: 'userLocation',
-        radius: 8,
-        color: '#fff',
-        weight: 2,
-        fillColor: '#1762C4',
-        fillOpacity: 1,
-        interactive: false
+    L.marker(point, {
+        pane: 'userLocation', icon: locationIcon, interactive: false, keyboard: false
     }).addTo(locationLayer);
     return point;
 }

@@ -106,12 +106,14 @@ public final class MainActivity extends Activity {
     private static final int NOTIFICATION_PERMISSION_REQUEST = 42;
     private static final long LOCATION_TIMEOUT_MS = 24_000;
     private static final long MAP_LOCATION_INTERVAL_MS = 3_000;
+    private static final long MAP_LOCATION_FIRST_FIX_MS = 12_000;
     private static final long MAP_LOCATION_EXPIRY_MS = 30_000;
     private static final long LOCATION_GPS_WAIT_MS = 5_000;
     private static final long LOCATION_CACHE_AGE_NS = 4_000_000_000L;
     private static final long LOCATION_EARLY_FIX_AGE_NS = 8_000_000_000L;
     private static final long LOCATION_FALLBACK_AGE_NS = 15_000_000_000L;
     private static final float MAX_LOCATION_ERROR_METERS = 2_500;
+    private static final float MAX_MAP_LOCATION_ERROR_METERS = 5_000;
     private static final float GOOD_LOCATION_ERROR_METERS = 40;
     private static final long VEHICLE_REFRESH_MS = 30_000;
     private static final long VOLGA_REFRESH_MS = 15_000;
@@ -144,7 +146,10 @@ public final class MainActivity extends Activity {
     private final Runnable refreshVehiclesLater = this::refreshVehicleLayers;
     private final Runnable locationTimeout = this::finishLocationSearch;
     private final Runnable locationGpsWait = this::acceptLocationIfReady;
-    private final Runnable mapLocationExpiry = this::clearMapLocation;
+    private final Runnable mapLocationExpiry = () -> {
+        clearMapLocation();
+        refreshLocationStatus(true);
+    };
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
             render();
@@ -183,6 +188,7 @@ public final class MainActivity extends Activity {
     private ScrollView board;
     private WebView map;
     private TextView mapStatus;
+    private TextView locationStatus;
     private Button citySearchButton;
     private Button clearCitySearch;
     private String citySearchRoute;
@@ -305,6 +311,11 @@ public final class MainActivity extends Activity {
         }
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        if (!themeRecreating) startMapLocation();
+    }
+
     @Override protected void onStop() {
         active = false;
         suspendVehicleLayers();
@@ -408,6 +419,11 @@ public final class MainActivity extends Activity {
         });
         mapStatus = text("Загружаем остановки…", 13, colors.muted(), false);
         add(heading, mapStatus, 3);
+        locationStatus = text("", 13, colors.accent(), true);
+        locationStatus.setVisibility(View.GONE);
+        locationStatus.setPadding(dp(4), dp(6), dp(4), dp(6));
+        locationStatus.setOnClickListener(view -> locateOnMap());
+        add(heading, locationStatus, 0);
         clearCitySearch = button("");
         clearCitySearch.setVisibility(View.GONE);
         clearCitySearch.setOnClickListener(view -> {
@@ -426,7 +442,6 @@ public final class MainActivity extends Activity {
         locationButton = iconButton(R.drawable.ic_my_location, "Моё местоположение", colors.card(), colors.accent());
         locationButton.setTooltipText("Моё местоположение");
         locationButton.setElevation(dp(3));
-        locationButton.setEnabled(false);
         locationButton.setOnClickListener(view -> locateOnMap());
 
         FrameLayout mapFrame = new FrameLayout(this);
@@ -481,6 +496,7 @@ public final class MainActivity extends Activity {
                     publishStops();
                     if (!showBoard && usableLocation(bestLocation)) publishMapLocation(bestLocation);
                     startMapLocation();
+                    acceptLocationIfReady();
                     publishCitySearch(citySearchStops != null);
                     if (stops.isEmpty()) publishRouteLine();
                     loadFavoriteLines();
@@ -2249,7 +2265,9 @@ public final class MainActivity extends Activity {
         locationRequested = true;
         cameraRevision++;
         fitFavoritesOnLoad = false;
-        locate(false);
+        LocationManager manager = getSystemService(LocationManager.class);
+        if (manager != null && !locationEnabled(manager)) showLocationSettings();
+        else locate(false);
     }
 
     private void locate(boolean forWalk) {
@@ -2276,6 +2294,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (requestCode != LOCATION_PERMISSION_REQUEST || showBoard != locateForWalk) return;
+        if (!showBoard) refreshLocationStatus(false);
         if (hasLocationPermission()) {
             if (locateForWalk) startLocationUpdates(true, true);
             else requestMapCenter();
@@ -2294,20 +2313,47 @@ public final class MainActivity extends Activity {
     }
 
     private void startMapLocation() {
-        if (active && mapReady && !showBoard && locationListener == null && hasLocationPermission()) {
+        if (!active || showBoard || isFinishing() || isDestroyed()) return;
+        if (locationListener == null) {
+            refreshLocationStatus(false);
+            if (!hasLocationPermission()) return;
             startLocationUpdates(false, false);
-        }
+        } else if (usableLocation(bestLocation)) refreshLocationStatus(false);
+    }
+
+    private boolean locationEnabled(LocationManager manager) {
+        if (manager == null) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) return manager.isLocationEnabled();
+        return Settings.Secure.getInt(getContentResolver(), Settings.Secure.LOCATION_MODE,
+                Settings.Secure.LOCATION_MODE_OFF) != Settings.Secure.LOCATION_MODE_OFF;
+    }
+
+    private void refreshLocationStatus(boolean waitingForSignal) {
+        if (!active || showBoard) return;
+        LocationManager manager = getSystemService(LocationManager.class);
+        String message = null;
+        if (manager == null) message = "Геолокация недоступна";
+        else if (!locationEnabled(manager)) message = "Включить геолокацию";
+        else if (!hasLocationPermission()) message = "Разрешить геолокацию";
+        else if (waitingForSignal) message = "Нет свежей геопозиции · повторить";
+        locationStatus.setText(message);
+        locationStatus.setVisibility(message == null ? View.GONE : View.VISIBLE);
     }
 
     private void requestMapCenter() {
-        if (showBoard || !mapReady || isDestroyed()) return;
+        if (showBoard || isDestroyed()) return;
+        if (locationListener != null && !usableLocation(bestLocation)
+                && SystemClock.elapsedRealtimeNanos() - locationSearchStartedNs > MAP_LOCATION_FIRST_FIX_MS * 1_000_000L) {
+            stopLocating();
+        }
         if (locationListener == null) startLocationUpdates(false, true);
         if (locationListener == null) return;
-        if (locationProviders(true).isEmpty()) {
+        if (!locationEnabled(locationManager)) {
+            refreshLocationStatus(false);
             showLocationSettings();
             return;
         }
-        if (usableLocation(bestLocation)) {
+        if (mapReady && usableLocation(bestLocation)) {
             showLocation(bestLocation);
             return;
         }
@@ -2315,6 +2361,7 @@ public final class MainActivity extends Activity {
         locationButton.setEnabled(false);
         locationButton.setContentDescription("Ищем геопозицию");
         locationButton.setAlpha(0.55f);
+        refreshLocationStatus(false);
         main.removeCallbacks(locationTimeout);
         main.postDelayed(locationTimeout, LOCATION_TIMEOUT_MS);
     }
@@ -2349,7 +2396,11 @@ public final class MainActivity extends Activity {
         List<String> enabledProviders = locationProviders(true);
         List<String> providers = forWalk ? enabledProviders : locationProviders(false);
         if (providers.isEmpty()) {
-            if (announceFailure) showLocationSettings();
+            if (!forWalk) refreshLocationStatus(true);
+            if (announceFailure) {
+                if (!locationEnabled(locationManager)) showLocationSettings();
+                else Toast.makeText(this, "Не удалось получить доступ к источнику геопозиции.", Toast.LENGTH_LONG).show();
+            }
             return;
         }
         for (String provider : enabledProviders) {
@@ -2370,11 +2421,21 @@ public final class MainActivity extends Activity {
                 acceptLocationIfReady();
             }
             @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
-            @Override public void onProviderEnabled(String provider) {}
+            @Override public void onProviderEnabled(String provider) {
+                if (locationListener == this && !forWalk) {
+                    refreshLocationStatus(false);
+                    if (!usableLocation(bestLocation)) {
+                        main.removeCallbacks(mapLocationExpiry);
+                        main.postDelayed(mapLocationExpiry, MAP_LOCATION_FIRST_FIX_MS);
+                    }
+                }
+            }
             @Override public void onProviderDisabled(String provider) {
-                if (locationListener == this && !forWalk && locationProviders(true).isEmpty()) {
+                if (locationListener == this && !forWalk && !locationEnabled(locationManager)) {
                     bestLocation = null;
                     clearMapLocation();
+                    resetMapCenterRequest();
+                    refreshLocationStatus(false);
                 }
             }
         };
@@ -2396,7 +2457,8 @@ public final class MainActivity extends Activity {
             if (announceFailure && forWalk) finishLocationSearch();
             else {
                 stopLocating();
-                if (announceFailure) showLocationSettings();
+                if (!forWalk) refreshLocationStatus(true);
+                if (announceFailure && !locationEnabled(locationManager)) showLocationSettings();
             }
             return;
         }
@@ -2407,6 +2469,8 @@ public final class MainActivity extends Activity {
             acceptLocationIfReady();
         } else if (usableLocation(bestLocation)) {
             publishMapLocation(bestLocation);
+        } else if (locationEnabled(locationManager)) {
+            main.postDelayed(mapLocationExpiry, MAP_LOCATION_FIRST_FIX_MS);
         }
     }
 
@@ -2418,9 +2482,10 @@ public final class MainActivity extends Activity {
         if (fix == null || !fix.hasAccuracy()) return false;
         float accuracy = fix.getAccuracy();
         long age = locationAge(fix);
-        return Float.isFinite(accuracy) && accuracy > 0 && accuracy <= MAX_LOCATION_ERROR_METERS
+        float accuracyLimit = showBoard ? MAX_LOCATION_ERROR_METERS : MAX_MAP_LOCATION_ERROR_METERS;
+        return Float.isFinite(accuracy) && accuracy > 0 && accuracy <= accuracyLimit
                 && age >= 0 && age <= LOCATION_FALLBACK_AGE_NS
-                && fix.getElapsedRealtimeNanos() >= locationSearchStartedNs - LOCATION_CACHE_AGE_NS
+                && (!showBoard || fix.getElapsedRealtimeNanos() >= locationSearchStartedNs - LOCATION_CACHE_AGE_NS)
                 && Arrivals.coordinate(fix.getLatitude(), fix.getLongitude()) != null;
     }
 
@@ -2436,23 +2501,30 @@ public final class MainActivity extends Activity {
     }
 
     private void acceptLocationIfReady() {
-        if (locationListener == null || (!showBoard && !centerLocationPending)
+        if (locationListener == null || (!showBoard && (!centerLocationPending || !mapReady))
                 || !usableLocation(bestLocation)) return;
         if (locationAge(bestLocation) > LOCATION_EARLY_FIX_AGE_NS) return;
-        if ((preciseLocationAllowed || showBoard)
-                && bestLocation.getAccuracy() > GOOD_LOCATION_ERROR_METERS) return;
+        if (showBoard && bestLocation.getAccuracy() > GOOD_LOCATION_ERROR_METERS) return;
         if (SystemClock.uptimeMillis() < preferGpsUntilMs
                 && !LocationManager.GPS_PROVIDER.equals(bestLocation.getProvider())) return;
         showLocation(bestLocation);
     }
 
     private void finishLocationSearch() {
-        if (usableLocation(bestLocation)) {
+        if ((showBoard || mapReady) && usableLocation(bestLocation)) {
             showLocation(bestLocation);
             return;
         }
         if (showBoard) stopLocating();
-        else resetMapCenterRequest();
+        else {
+            if (!mapReady && usableLocation(bestLocation)) {
+                resetMapCenterRequest();
+                Toast.makeText(this, "Геопозиция найдена. Карта ещё загружается.", Toast.LENGTH_LONG).show();
+                return;
+            }
+            resetMapCenterRequest();
+            refreshLocationStatus(true);
+        }
         Toast.makeText(this, preciseLocationAllowed
                         ? "Не удалось получить свежую геопозицию. Попробуйте ещё раз."
                         : "Не удалось определить геопозицию. Проверьте доступ к точному местоположению.",
@@ -2473,13 +2545,15 @@ public final class MainActivity extends Activity {
     }
 
     private void publishMapLocation(Location fix) {
-        if (!active || showBoard || !mapReady) return;
+        if (!active || showBoard) return;
+        refreshLocationStatus(false);
+        main.removeCallbacks(mapLocationExpiry);
+        main.postDelayed(mapLocationExpiry, Math.max(0, MAP_LOCATION_EXPIRY_MS - locationAge(fix) / 1_000_000L));
+        if (!mapReady) return;
         float accuracy = fix.getAccuracy();
         boolean approximate = !preciseLocationAllowed || accuracy > 100;
         map.evaluateJavascript("updateLocation(" + fix.getLatitude() + "," + fix.getLongitude()
                 + "," + accuracy + "," + approximate + ")", null);
-        main.removeCallbacks(mapLocationExpiry);
-        main.postDelayed(mapLocationExpiry, Math.max(0, MAP_LOCATION_EXPIRY_MS - locationAge(fix) / 1_000_000L));
     }
 
     private void clearMapLocation() {
@@ -2493,7 +2567,7 @@ public final class MainActivity extends Activity {
         if (locationButton != null) {
             locationButton.setContentDescription("Моё местоположение");
             locationButton.setAlpha(1f);
-            locationButton.setEnabled(mapReady);
+            locationButton.setEnabled(true);
         }
     }
 
