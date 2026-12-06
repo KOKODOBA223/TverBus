@@ -429,10 +429,17 @@ public final class MainActivity extends Activity {
             preferences.edit().putBoolean("approaching_buses", checked).apply();
             if (mapReady) map.evaluateJavascript("setApproaching(" + checked + ")", null);
         });
+        microReleaseButton = button("Микро-релизы");
+        microReleaseButton.setOnClickListener(view -> {
+            if (microRelease == null) checkMicroRelease(true);
+            else downloadRelease(microRelease);
+        });
+        add(vehicleControls, microReleaseButton, 4);
         layers.setOnClickListener(view -> {
             boolean expand = vehicleControls.getVisibility() != View.VISIBLE;
             vehicleControls.setVisibility(expand ? View.VISIBLE : View.GONE);
             layers.setContentDescription(expand ? "Закрыть настройки" : "Открыть настройки");
+            if (expand) checkMicroRelease(false);
         });
         mapStatus = text("Загружаем остановки…", 13, colors.muted(), false);
         add(heading, mapStatus, 3);
@@ -1085,8 +1092,13 @@ public final class MainActivity extends Activity {
 
     private static final long UPDATE_CHECK_INTERVAL = 30 * 60_000L;
     private static final long UPDATE_POSTPONE_INTERVAL = 24 * 60 * 60_000L;
+    private static final long MICRO_RELEASE_CHECK_INTERVAL = 5 * 60_000L;
     private final Runnable checkForUpdates = this::checkRelease;
     private boolean releaseCheckRunning;
+    private Button microReleaseButton;
+    private ReleaseUpdate microRelease;
+    private boolean microCheckRunning;
+    private long nextMicroReleaseCheck;
     private android.app.AlertDialog updateDialog;
 
     private void checkRelease() {
@@ -1098,8 +1110,7 @@ public final class MainActivity extends Activity {
         workers.execute(() -> {
             ReleaseUpdate update = null;
             try {
-                String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-                update = ReleaseUpdate.latest(version);
+                update = ReleaseUpdate.latestGlobal(installedVersion());
             } catch (IOException | JSONException | PackageManager.NameNotFoundException unavailable) {
                 // Retry the next time the app checks for updates.
             }
@@ -1123,14 +1134,51 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private String installedVersion() throws PackageManager.NameNotFoundException {
+        return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+    }
+
+    private void checkMicroRelease(boolean manual) {
+        if (!active || isFinishing() || isDestroyed() || microCheckRunning) return;
+        if (!manual && SystemClock.elapsedRealtime() < nextMicroReleaseCheck) return;
+        microCheckRunning = true;
+        microReleaseButton.setText("Проверяем микро-релизы…");
+        microReleaseButton.setEnabled(false);
+        workers.execute(() -> {
+            ReleaseUpdate result;
+            try {
+                result = ReleaseUpdate.latestMicro(installedVersion());
+            } catch (IOException | JSONException | PackageManager.NameNotFoundException unavailable) {
+                main.post(() -> finishMicroReleaseCheck(null, false));
+                return;
+            }
+            main.post(() -> finishMicroReleaseCheck(result, true));
+        });
+    }
+
+    private void finishMicroReleaseCheck(ReleaseUpdate update, boolean success) {
+        microCheckRunning = false;
+        if (isFinishing() || isDestroyed()) return;
+        microRelease = update;
+        microReleaseButton.setEnabled(true);
+        if (!success) {
+            microReleaseButton.setText("Микро-релизы · повторить проверку");
+            return;
+        }
+        nextMicroReleaseCheck = SystemClock.elapsedRealtime() + MICRO_RELEASE_CHECK_INTERVAL;
+        microReleaseButton.setText(update == null ? "Новых микро-релизов нет"
+                : "Скачать микро-релиз " + update.version());
+    }
+
     private void postponeRelease(ReleaseUpdate update) {
         preferences.edit().putString("postponed_release", update.version())
                 .putLong("postponed_until", System.currentTimeMillis() + UPDATE_POSTPONE_INTERVAL).apply();
     }
 
     private boolean alreadyDownloadingRelease(ReleaseUpdate update) {
-        if (!update.version().equals(preferences.getString("update_download_version", ""))) return false;
-        long id = preferences.getLong("update_download_id", -1);
+        String suffix = update.channel() == ReleaseUpdate.Channel.MICRO ? "_micro" : "";
+        if (!update.version().equals(preferences.getString("update_download_version" + suffix, ""))) return false;
+        long id = preferences.getLong("update_download_id" + suffix, -1);
         DownloadManager manager = getSystemService(DownloadManager.class);
         if (manager == null || id < 0) return false;
         try (android.database.Cursor cursor = manager.query(new DownloadManager.Query().setFilterById(id))) {
@@ -1143,6 +1191,10 @@ public final class MainActivity extends Activity {
     }
 
     private void downloadRelease(ReleaseUpdate update) {
+        if (alreadyDownloadingRelease(update)) {
+            Toast.makeText(this, "Загрузка уже запущена. Проверьте уведомления Android.", Toast.LENGTH_LONG).show();
+            return;
+        }
         try {
             DownloadManager manager = getSystemService(DownloadManager.class);
             if (manager == null) throw new IllegalStateException("DownloadManager unavailable");
@@ -1157,8 +1209,9 @@ public final class MainActivity extends Activity {
                 request.setDestinationInExternalFilesDir(this, android.os.Environment.DIRECTORY_DOWNLOADS, file);
             }
             long id = manager.enqueue(request);
-            preferences.edit().putString("update_download_version", update.version())
-                    .putLong("update_download_id", id).apply();
+            String suffix = update.channel() == ReleaseUpdate.Channel.MICRO ? "_micro" : "";
+            preferences.edit().putString("update_download_version" + suffix, update.version())
+                    .putLong("update_download_id" + suffix, id).apply();
             Toast.makeText(this, "Загрузка обновления началась", Toast.LENGTH_SHORT).show();
         } catch (IllegalArgumentException | IllegalStateException | SecurityException unavailable) {
             Toast.makeText(this, "Не удалось начать загрузку APK", Toast.LENGTH_LONG).show();
