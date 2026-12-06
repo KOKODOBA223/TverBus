@@ -660,9 +660,15 @@ window.clearLocation = function () {
     locationLayer.clearLayers();
 };
 
-window.showLocation = function (lat, lng, accuracy, approximate) {
-    currentLocation = {lat, lng, accuracy, approximate, shownAt: Date.now()};
-    const point = drawLocation(lat, lng, accuracy, approximate);
+window.updateLocation = function (lat, lng, accuracy, approximate) {
+    currentLocation = {lat, lng, accuracy, approximate};
+    drawLocation(lat, lng, accuracy, approximate);
+};
+
+window.centerOnLocation = function () {
+    if (!currentLocation) return;
+    const {lat, lng, accuracy, approximate} = currentLocation;
+    const point = L.latLng(lat, lng);
     map.setMaxBounds(tverBounds.contains(point) ? tverBounds : null);
     const fittedZoom = map.getBoundsZoom(point.toBounds(accuracy * 2.8), false, L.point(48, 48));
     const maxZoom = approximate ? 15 : 17;
@@ -671,7 +677,7 @@ window.showLocation = function (lat, lng, accuracy, approximate) {
 
 window.readMapCamera = function () {
     const center = map.getCenter();
-    return {lat: center.lat, lng: center.lng, zoom: map.getZoom(), location: currentLocation};
+    return {lat: center.lat, lng: center.lng, zoom: map.getZoom()};
 };
 
 window.restoreMapCamera = function (state) {
@@ -679,10 +685,4 @@ window.restoreMapCamera = function (state) {
     const center = L.latLng(state.lat, state.lng);
     map.setMaxBounds(tverBounds.contains(center) ? tverBounds : null);
     map.setView(center, state.zoom);
-    const location = state.location;
-    if (location && [location.lat, location.lng, location.accuracy, location.shownAt].every(Number.isFinite)
-        && Date.now() - location.shownAt >= 0 && Date.now() - location.shownAt <= 15_000) {
-        currentLocation = location;
-        drawLocation(location.lat, location.lng, location.accuracy, location.approximate);
-    }
 };

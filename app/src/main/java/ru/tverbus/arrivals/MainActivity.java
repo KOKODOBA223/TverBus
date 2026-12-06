@@ -105,6 +105,8 @@ public final class MainActivity extends Activity {
     private static final int LOCATION_PERMISSION_REQUEST = 41;
     private static final int NOTIFICATION_PERMISSION_REQUEST = 42;
     private static final long LOCATION_TIMEOUT_MS = 24_000;
+    private static final long MAP_LOCATION_INTERVAL_MS = 3_000;
+    private static final long MAP_LOCATION_EXPIRY_MS = 30_000;
     private static final long LOCATION_GPS_WAIT_MS = 5_000;
     private static final long LOCATION_CACHE_AGE_NS = 4_000_000_000L;
     private static final long LOCATION_EARLY_FIX_AGE_NS = 8_000_000_000L;
@@ -142,6 +144,7 @@ public final class MainActivity extends Activity {
     private final Runnable refreshVehiclesLater = this::refreshVehicleLayers;
     private final Runnable locationTimeout = this::finishLocationSearch;
     private final Runnable locationGpsWait = this::acceptLocationIfReady;
+    private final Runnable mapLocationExpiry = this::clearMapLocation;
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
             render();
@@ -229,6 +232,7 @@ public final class MainActivity extends Activity {
     private long locationSearchStartedNs;
     private long preferGpsUntilMs;
     private boolean preciseLocationAllowed;
+    private boolean centerLocationPending;
 
     @Override protected void onCreate(Bundle state) {
         preferences = getSharedPreferences("tver_bus", MODE_PRIVATE);
@@ -295,6 +299,7 @@ public final class MainActivity extends Activity {
         main.post(ticker);
         if (hasArrivalScreen()) refresh(null);
         if (!showBoard) {
+            startMapLocation();
             loadFavoriteLines();
             refreshVehicleLayers();
         }
@@ -472,8 +477,10 @@ public final class MainActivity extends Activity {
                         savedMapCamera = null;
                     }
                     fitFavoritesOnLoad |= !keepCamera && showFavoriteRoutes.isChecked() && cameraRevision == 0;
-                    locationButton.setEnabled(locationListener == null);
+                    locationButton.setEnabled(!centerLocationPending);
                     publishStops();
+                    if (!showBoard && usableLocation(bestLocation)) publishMapLocation(bestLocation);
+                    startMapLocation();
                     publishCitySearch(citySearchStops != null);
                     if (stops.isEmpty()) publishRouteLine();
                     loadFavoriteLines();
@@ -2233,6 +2240,7 @@ public final class MainActivity extends Activity {
             map.evaluateJavascript("resizeMap()", null);
         });
         showMapTrip(null, null);
+        startMapLocation();
         loadFavoriteLines();
         refreshVehicleLayers();
     }
@@ -2247,7 +2255,8 @@ public final class MainActivity extends Activity {
     private void locate(boolean forWalk) {
         locateForWalk = forWalk;
         if (hasLocationPermission()) {
-            startLocating();
+            if (locateForWalk) startLocationUpdates(true, true);
+            else requestMapCenter();
         } else {
             requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
                     Manifest.permission.ACCESS_COARSE_LOCATION}, LOCATION_PERMISSION_REQUEST);
@@ -2268,7 +2277,8 @@ public final class MainActivity extends Activity {
         }
         if (requestCode != LOCATION_PERMISSION_REQUEST || showBoard != locateForWalk) return;
         if (hasLocationPermission()) {
-            startLocating();
+            if (locateForWalk) startLocationUpdates(true, true);
+            else requestMapCenter();
         } else if (grants.length > 0
                 && !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_COARSE_LOCATION)) {
             showSettingsSheet("Доступ к местоположению", "Разрешите доступ к геопозиции в настройках приложения.",
@@ -2283,32 +2293,66 @@ public final class MainActivity extends Activity {
                 || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
-    private void startLocating() {
-        if (showBoard != locateForWalk || (!mapReady && !locateForWalk) || isDestroyed()) return;
-        stopLocating();
-        locationManager = getSystemService(LocationManager.class);
-        if (locationManager == null) {
-            Toast.makeText(this, "На устройстве недоступна геолокация.", Toast.LENGTH_LONG).show();
+    private void startMapLocation() {
+        if (active && mapReady && !showBoard && locationListener == null && hasLocationPermission()) {
+            startLocationUpdates(false, false);
+        }
+    }
+
+    private void requestMapCenter() {
+        if (showBoard || !mapReady || isDestroyed()) return;
+        if (locationListener == null) startLocationUpdates(false, true);
+        if (locationListener == null) return;
+        if (locationProviders(true).isEmpty()) {
+            showLocationSettings();
             return;
         }
+        if (usableLocation(bestLocation)) {
+            showLocation(bestLocation);
+            return;
+        }
+        centerLocationPending = true;
+        locationButton.setEnabled(false);
+        locationButton.setContentDescription("Ищем геопозицию");
+        locationButton.setAlpha(0.55f);
+        main.removeCallbacks(locationTimeout);
+        main.postDelayed(locationTimeout, LOCATION_TIMEOUT_MS);
+    }
+
+    private List<String> locationProviders(boolean enabledOnly) {
         List<String> providers = new ArrayList<>();
-        preciseLocationAllowed = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                == PackageManager.PERMISSION_GRANTED;
-        locationSearchStartedNs = SystemClock.elapsedRealtimeNanos();
-        for (String provider : locationManager.getProviders(true)) {
+        for (String provider : locationManager.getProviders(enabledOnly)) {
             if (LocationManager.NETWORK_PROVIDER.equals(provider) || "fused".equals(provider)
                     || (preciseLocationAllowed && LocationManager.GPS_PROVIDER.equals(provider))) {
                 providers.add(provider);
             }
         }
-        if (providers.isEmpty()) {
-            showSettingsSheet("Включите геолокацию", "Она поможет найти вас на карте.",
-                    new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+        return providers;
+    }
+
+    private void showLocationSettings() {
+        showSettingsSheet("Включите геолокацию", "Она поможет найти вас на карте.",
+                new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+    }
+
+    private void startLocationUpdates(boolean forWalk, boolean announceFailure) {
+        if (!active || isDestroyed() || showBoard != forWalk) return;
+        if (forWalk) stopLocating();
+        locationManager = getSystemService(LocationManager.class);
+        if (locationManager == null) {
+            if (announceFailure) Toast.makeText(this, "На устройстве недоступна геолокация.", Toast.LENGTH_LONG).show();
             return;
         }
-
-        if (!locateForWalk) map.evaluateJavascript("clearLocation()", null);
-        for (String provider : providers) {
+        preciseLocationAllowed = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+        locationSearchStartedNs = SystemClock.elapsedRealtimeNanos();
+        List<String> enabledProviders = locationProviders(true);
+        List<String> providers = forWalk ? enabledProviders : locationProviders(false);
+        if (providers.isEmpty()) {
+            if (announceFailure) showLocationSettings();
+            return;
+        }
+        for (String provider : enabledProviders) {
             try {
                 keepBetterLocation(locationManager.getLastKnownLocation(provider));
             } catch (SecurityException | IllegalArgumentException unavailable) {
@@ -2318,19 +2362,29 @@ public final class MainActivity extends Activity {
         locationListener = new LocationListener() {
             @Override public void onLocationChanged(Location fix) {
                 if (locationListener != this) return;
+                Location previous = bestLocation;
+                if (!forWalk && previous != null && fix != null
+                        && fix.getElapsedRealtimeNanos() < previous.getElapsedRealtimeNanos()) return;
                 keepBetterLocation(fix);
+                if (!forWalk && previous != bestLocation) publishMapLocation(bestLocation);
                 acceptLocationIfReady();
             }
             @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
             @Override public void onProviderEnabled(String provider) {}
-            @Override public void onProviderDisabled(String provider) {}
+            @Override public void onProviderDisabled(String provider) {
+                if (locationListener == this && !forWalk && locationProviders(true).isEmpty()) {
+                    bestLocation = null;
+                    clearMapLocation();
+                }
+            }
         };
         boolean registered = false;
         for (String provider : providers) {
             try {
-                locationManager.requestLocationUpdates(provider, 1_000, 0, locationListener, Looper.getMainLooper());
+                locationManager.requestLocationUpdates(provider, forWalk ? 1_000 : MAP_LOCATION_INTERVAL_MS,
+                        0, locationListener, Looper.getMainLooper());
                 registered = true;
-                if (LocationManager.GPS_PROVIDER.equals(provider)) {
+                if (LocationManager.GPS_PROVIDER.equals(provider) && enabledProviders.contains(provider)) {
                     preferGpsUntilMs = SystemClock.uptimeMillis() + LOCATION_GPS_WAIT_MS;
                     main.postAtTime(locationGpsWait, preferGpsUntilMs);
                 }
@@ -2339,18 +2393,21 @@ public final class MainActivity extends Activity {
             }
         }
         if (!registered) {
-            locationTimeout.run();
+            if (announceFailure && forWalk) finishLocationSearch();
+            else {
+                stopLocating();
+                if (announceFailure) showLocationSettings();
+            }
             return;
         }
-        Button waiting = locateForWalk ? walkButton : locationButton;
-        waiting.setEnabled(false);
-        if (locateForWalk) waiting.setText("Ищем геопозицию…");
-        else {
-            waiting.setContentDescription("Ищем геопозицию");
-            waiting.setAlpha(0.55f);
+        if (forWalk) {
+            walkButton.setEnabled(false);
+            walkButton.setText("Ищем геопозицию…");
+            main.postDelayed(locationTimeout, LOCATION_TIMEOUT_MS);
+            acceptLocationIfReady();
+        } else if (usableLocation(bestLocation)) {
+            publishMapLocation(bestLocation);
         }
-        main.postDelayed(locationTimeout, LOCATION_TIMEOUT_MS);
-        acceptLocationIfReady();
     }
 
     private static long locationAge(Location fix) {
@@ -2379,9 +2436,10 @@ public final class MainActivity extends Activity {
     }
 
     private void acceptLocationIfReady() {
-        if (locationListener == null || !usableLocation(bestLocation)) return;
+        if (locationListener == null || (!showBoard && !centerLocationPending)
+                || !usableLocation(bestLocation)) return;
         if (locationAge(bestLocation) > LOCATION_EARLY_FIX_AGE_NS) return;
-        if ((preciseLocationAllowed || locateForWalk)
+        if ((preciseLocationAllowed || showBoard)
                 && bestLocation.getAccuracy() > GOOD_LOCATION_ERROR_METERS) return;
         if (SystemClock.uptimeMillis() < preferGpsUntilMs
                 && !LocationManager.GPS_PROVIDER.equals(bestLocation.getProvider())) return;
@@ -2393,7 +2451,8 @@ public final class MainActivity extends Activity {
             showLocation(bestLocation);
             return;
         }
-        stopLocating();
+        if (showBoard) stopLocating();
+        else resetMapCenterRequest();
         Toast.makeText(this, preciseLocationAllowed
                         ? "Не удалось получить свежую геопозицию. Попробуйте ещё раз."
                         : "Не удалось определить геопозицию. Проверьте доступ к точному местоположению.",
@@ -2401,25 +2460,46 @@ public final class MainActivity extends Activity {
     }
 
     private void showLocation(Location fix) {
-        stopLocating();
-        if (locateForWalk && showBoard) {
+        if (showBoard) {
+            stopLocating();
             if (fix.getAccuracy() <= 200) calculateWalk(fix, stop, route);
             else Toast.makeText(this, "Геопозиция слишком приблизительная, чтобы оценить время пешком.",
                     Toast.LENGTH_LONG).show();
-        } else if (!showBoard && mapReady) {
-            float accuracy = fix.getAccuracy();
-            boolean approximate = !preciseLocationAllowed || accuracy > 100;
-            map.evaluateJavascript("showLocation(" + fix.getLatitude() + "," + fix.getLongitude()
-                    + "," + accuracy + "," + approximate + ")", null);
-            if (approximate) {
-                Toast.makeText(this, "Геопозиция приблизительная, точность около " + Math.round(accuracy) + " м.",
-                        Toast.LENGTH_LONG).show();
-            }
+        } else {
+            resetMapCenterRequest();
+            publishMapLocation(fix);
+            map.evaluateJavascript("centerOnLocation()", null);
+        }
+    }
+
+    private void publishMapLocation(Location fix) {
+        if (!active || showBoard || !mapReady) return;
+        float accuracy = fix.getAccuracy();
+        boolean approximate = !preciseLocationAllowed || accuracy > 100;
+        map.evaluateJavascript("updateLocation(" + fix.getLatitude() + "," + fix.getLongitude()
+                + "," + accuracy + "," + approximate + ")", null);
+        main.removeCallbacks(mapLocationExpiry);
+        main.postDelayed(mapLocationExpiry, Math.max(0, MAP_LOCATION_EXPIRY_MS - locationAge(fix) / 1_000_000L));
+    }
+
+    private void clearMapLocation() {
+        main.removeCallbacks(mapLocationExpiry);
+        if (mapReady) map.evaluateJavascript("clearLocation()", null);
+    }
+
+    private void resetMapCenterRequest() {
+        centerLocationPending = false;
+        main.removeCallbacks(locationTimeout);
+        if (locationButton != null) {
+            locationButton.setContentDescription("Моё местоположение");
+            locationButton.setAlpha(1f);
+            locationButton.setEnabled(mapReady);
         }
     }
 
     private void stopLocating() {
-        main.removeCallbacks(locationTimeout);
+        resetMapCenterRequest();
+        clearMapLocation();
         main.removeCallbacks(locationGpsWait);
         bestLocation = null;
         preferGpsUntilMs = 0;
@@ -2431,11 +2511,6 @@ public final class MainActivity extends Activity {
             } catch (SecurityException revoked) {
                 // The permission can be revoked while a search is running.
             }
-        }
-        if (locationButton != null) {
-            locationButton.setContentDescription("Моё местоположение");
-            locationButton.setAlpha(1f);
-            locationButton.setEnabled(mapReady);
         }
         if (walkButton != null) {
             walkButton.setText("Успею?");
