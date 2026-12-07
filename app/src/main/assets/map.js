@@ -34,6 +34,7 @@ const vehicleRoute = L.featureGroup().addTo(map);
 map.createPane('userLocation').style.zIndex = 625;
 const locationIcon = L.divIcon({className: 'user-location-dot', iconSize: [20, 20], iconAnchor: [10, 10]});
 const locationLayer = L.layerGroup().addTo(map);
+const networkLocationLayer = L.layerGroup().addTo(map);
 const vehicleLayers = new Map([
     ['YANDEX', {label: 'Яндекс Карты', layer: L.layerGroup().addTo(map), markers: []}],
     ['VOLGA', {label: 'Волга', layer: L.layerGroup().addTo(map), markers: []}],
@@ -629,6 +630,39 @@ window.setVehicles = function (source, routes) {
 };
 
 let locationRequest;
+let networkLocationRequest;
+
+window.beginNetworkLocation = function (request) {
+    networkLocationRequest = {request, center: true};
+    networkLocationLayer.clearLayers();
+};
+
+window.cancelNetworkLocation = function () {
+    networkLocationRequest = undefined;
+    networkLocationLayer.clearLayers();
+};
+
+window.showNetworkLocation = function (request, lat, lng, accuracy) {
+    if (networkLocationRequest?.request !== request) return;
+    const {center} = networkLocationRequest;
+    networkLocationRequest = undefined;
+    const fix = locationRequest?.fix;
+    const age = fix ? Date.now() - fix.timestamp : Infinity;
+    if (age >= 0 && age <= 15000 && fix.accuracy <= accuracy) {
+        TverBus.networkLocationShown(request, false, 0);
+        return;
+    }
+    locationLayer.clearLayers();
+    const point = L.latLng(lat, lng);
+    const area = L.circle(point, {pane: 'userLocation', radius: accuracy, color: '#3e8783',
+        weight: 2, dashArray: '5 5', fillOpacity: 0.18}).addTo(networkLocationLayer);
+    area.bindTooltip('Примерное местоположение · beaconDB');
+    if (center) {
+        map.setMaxBounds(tverBounds.contains(point) ? tverBounds : null);
+        map.fitBounds(area.getBounds(), {maxZoom: 16, padding: [24, 24]});
+    }
+    TverBus.networkLocationShown(request, true, Math.round(accuracy));
+};
 
 window.stopLeafletLocation = function () {
     locationRequest = undefined;
@@ -636,10 +670,32 @@ window.stopLeafletLocation = function () {
     locationLayer.clearLayers();
 };
 
+function centerOnFix(fix) {
+    const {latlng, bounds} = fix;
+    locationRequest.center = false;
+    map.setMaxBounds(tverBounds.contains(latlng) ? tverBounds : null);
+    const zoom = Math.max(map.getMinZoom(), Math.min(17, map.getBoundsZoom(bounds)));
+    map.setView(latlng, zoom);
+}
+
 window.startLeafletLocation = function (session, forWalk, center) {
+    if (!forWalk && locationRequest && !locationRequest.forWalk) {
+        locationRequest.session = session;
+        if (center) {
+            const fix = locationRequest.fix;
+            const age = fix ? Date.now() - fix.timestamp : Infinity;
+            if (age >= 0 && age <= 15000) centerOnFix(fix);
+            else {
+                locationRequest.center = true;
+                locationRequest.errorReported = false;
+            }
+        }
+        return;
+    }
     window.stopLeafletLocation();
     locationRequest = {session, forWalk, center};
-    map.locate({watch: true, setView: false, enableHighAccuracy: true, timeout: 20000, maximumAge: 0});
+    map.locate({watch: true, setView: false, enableHighAccuracy: true,
+        timeout: forWalk ? 20000 : 60000, maximumAge: 0});
 };
 
 map.on('locationfound', event => {
@@ -651,25 +707,30 @@ map.on('locationfound', event => {
         TverBus.walkingLocation(session, latlng.lat, latlng.lng, accuracy);
         return;
     }
+    networkLocationLayer.clearLayers();
     locationLayer.clearLayers();
     L.circle(latlng, {pane: 'userLocation', radius: accuracy, color: '#1762c4',
         weight: 1, fillOpacity: 0.14, interactive: false}).addTo(locationLayer);
     L.marker(latlng, {pane: 'userLocation', icon: locationIcon,
         interactive: false, keyboard: false}).addTo(locationLayer);
-    if (locationRequest.center) {
-        locationRequest.center = false;
-        map.setMaxBounds(tverBounds.contains(latlng) ? tverBounds : null);
-        const zoom = Math.max(map.getMinZoom(), Math.min(17, map.getBoundsZoom(event.bounds)));
-        map.setView(latlng, zoom);
-    }
+    locationRequest.fix = event;
+    if (locationRequest.center) centerOnFix(event);
 });
 
-map.on('locationerror', () => {
+map.on('dragstart', () => {
+    if (locationRequest && !locationRequest.forWalk) locationRequest.center = false;
+    if (networkLocationRequest) networkLocationRequest.center = false;
+});
+
+map.on('locationerror', event => {
     if (!locationRequest) return;
-    const {session, forWalk, center} = locationRequest;
-    if (forWalk) window.stopLeafletLocation();
-    else locationRequest.center = false;
-    if (forWalk || center) TverBus.mapLocationError(session);
+    const {session, forWalk, center, errorReported} = locationRequest;
+    const terminal = event.code === 0 || event.code === 1;
+    if (forWalk || terminal) window.stopLeafletLocation();
+    else if (center) locationRequest.errorReported = true;
+    if (forWalk || terminal || (center && !errorReported)) {
+        TverBus.mapLocationError(session, event.code, forWalk || center);
+    }
 });
 
 window.readMapCamera = function () {
