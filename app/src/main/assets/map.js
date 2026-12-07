@@ -33,8 +33,6 @@ map.createPane('vehicleRoute').style.zIndex = 392;
 const vehicleRoute = L.featureGroup().addTo(map);
 map.createPane('userLocation').style.zIndex = 625;
 const locationIcon = L.divIcon({className: 'user-location-dot', iconSize: [20, 20], iconAnchor: [10, 10]});
-const lastLocationIcon = L.divIcon({className: 'user-location-dot user-location-dot--last',
-    iconSize: [20, 20], iconAnchor: [10, 10]});
 const locationLayer = L.layerGroup().addTo(map);
 const vehicleLayers = new Map([
     ['YANDEX', {label: 'Яндекс Карты', layer: L.layerGroup().addTo(map), markers: []}],
@@ -59,7 +57,6 @@ let favoriteRouteData = [];
 const vehicleTracks = new Map();
 const requestedVehicleTracks = new Set();
 let openBusPopup;
-let currentLocation;
 let arrivalFocus;
 let showApproaching = true;
 function refreshBusIndicators() {
@@ -631,46 +628,49 @@ window.setVehicles = function (source, routes) {
     refreshBusIndicators();
 };
 
-function drawLocation(lat, lng, accuracy, approximate, lastKnown) {
-    const point = L.latLng(lat, lng);
+let locationRequest;
+
+window.stopLeafletLocation = function () {
+    locationRequest = undefined;
+    map.stopLocate();
     locationLayer.clearLayers();
-    if (accuracy > 0) {
-        L.circle(point, {
-            pane: 'userLocation',
-            radius: accuracy,
-            color: lastKnown ? '#6d7f88' : '#1762C4',
-            weight: approximate ? 2 : 1,
-            dashArray: approximate || lastKnown ? '5 5' : null,
-            fillOpacity: 0.14,
-            interactive: false
-        }).addTo(locationLayer);
+};
+
+window.startLeafletLocation = function (session, forWalk, center) {
+    window.stopLeafletLocation();
+    locationRequest = {session, forWalk, center};
+    map.locate({watch: true, setView: false, enableHighAccuracy: true, timeout: 20000, maximumAge: 0});
+};
+
+map.on('locationfound', event => {
+    if (!locationRequest) return;
+    const {latlng, accuracy} = event;
+    if (locationRequest.forWalk) {
+        const {session} = locationRequest;
+        window.stopLeafletLocation();
+        TverBus.walkingLocation(session, latlng.lat, latlng.lng, accuracy);
+        return;
     }
-    if (approximate) return point;
-    L.marker(point, {
-        pane: 'userLocation', icon: lastKnown ? lastLocationIcon : locationIcon, interactive: false, keyboard: false
-    }).addTo(locationLayer);
-    return point;
-}
-
-window.clearLocation = function () {
-    currentLocation = undefined;
     locationLayer.clearLayers();
-};
+    L.circle(latlng, {pane: 'userLocation', radius: accuracy, color: '#1762c4',
+        weight: 1, fillOpacity: 0.14, interactive: false}).addTo(locationLayer);
+    L.marker(latlng, {pane: 'userLocation', icon: locationIcon,
+        interactive: false, keyboard: false}).addTo(locationLayer);
+    if (locationRequest.center) {
+        locationRequest.center = false;
+        map.setMaxBounds(tverBounds.contains(latlng) ? tverBounds : null);
+        const zoom = Math.max(map.getMinZoom(), Math.min(17, map.getBoundsZoom(event.bounds)));
+        map.setView(latlng, zoom);
+    }
+});
 
-window.updateLocation = function (lat, lng, accuracy, approximate, lastKnown) {
-    currentLocation = {lat, lng, accuracy, approximate};
-    drawLocation(lat, lng, accuracy, approximate, lastKnown);
-};
-
-window.centerOnLocation = function () {
-    if (!currentLocation) return;
-    const {lat, lng, accuracy, approximate} = currentLocation;
-    const point = L.latLng(lat, lng);
-    map.setMaxBounds(tverBounds.contains(point) ? tverBounds : null);
-    const fittedZoom = map.getBoundsZoom(point.toBounds(accuracy * 2.8), false, L.point(48, 48));
-    const maxZoom = approximate ? 15 : 17;
-    map.setView(point, Math.max(11, Math.min(maxZoom, fittedZoom)));
-};
+map.on('locationerror', () => {
+    if (!locationRequest) return;
+    const {session, forWalk, center} = locationRequest;
+    if (forWalk) window.stopLeafletLocation();
+    else locationRequest.center = false;
+    if (forWalk || center) TverBus.mapLocationError(session);
+});
 
 window.readMapCamera = function () {
     const center = map.getCenter();
