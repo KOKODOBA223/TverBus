@@ -65,6 +65,12 @@ final class Bustime {
 
     private record StopPage(Arrivals.HttpPage page, Match match, String status) {}
 
+    static Result terminalPlan(Stop stop, String number) throws IOException, JSONException {
+        if (!number.matches("[0-9]{1,4}[а-яА-ЯёЁa-zA-Z]{0,3}")) return Arrivals.unavailable("Нет плана отправлений");
+        Arrivals.HttpPage page = Arrivals.readPage(CITY + "/bus-" + Arrivals.encode(number.toLowerCase(Locale.ROOT)) + "/");
+        return LayerSchedule.terminal(page.body(), stop, page.at(), Instant.now());
+    }
+
     synchronized Result fetch(Stop stop, String route) throws IOException, JSONException {
         StopPage stopPage = loadStopPage(stop);
         if (stopPage.page() == null) return Arrivals.unavailable(stopPage.status());

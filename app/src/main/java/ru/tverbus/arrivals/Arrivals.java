@@ -49,8 +49,12 @@ final class Arrivals {
     record YandexBranch(String id, String destination, List<Coordinate> stops, List<List<Coordinate>> paths) {}
     record YandexLine(List<YandexBranch> branches, Set<String> boardingIds) {}
     record YandexStop(String id, JSONObject data) {
+        Result scheduled(String route, Instant now) throws JSONException {
+            return data == null ? unavailable("Нет сохранённого плана") : yandexTimes(data, route, now, false);
+        }
+
         Result forecast(String route, Instant now) throws JSONException {
-            return data == null ? unavailable("Площадка не найдена в Яндекс Картах") : yandexTimes(data, route, now);
+            return data == null ? unavailable("Площадка не найдена в Яндекс Картах") : yandexTimes(data, route, now, true);
         }
     }
 
@@ -69,6 +73,10 @@ final class Arrivals {
             }
         }
         return result;
+    }
+
+    static String plannedSchedule(long platform, java.time.LocalDate date) throws IOException {
+        return read(VOLGA + "/stations/" + platform + "/schedules?date=" + date);
     }
 
     static List<Route> volgaRoutes(Stop stop) throws IOException, JSONException {
@@ -195,7 +203,7 @@ final class Arrivals {
     }
 
     static Result parseYandex(JSONObject state, String id, String route, Instant now) throws JSONException {
-        return yandexTimes(yandexStopData(state, id), route, now);
+        return yandexTimes(yandexStopData(state, id), route, now, true);
     }
 
     private static JSONObject yandexStopData(JSONObject state, String id) throws JSONException {
@@ -321,10 +329,10 @@ final class Arrivals {
         }
     }
 
-    private static Result yandexTimes(JSONObject data, String route, Instant now) throws JSONException {
+    private static Result yandexTimes(JSONObject data, String route, Instant now, boolean live) throws JSONException {
         List<Time> times = new ArrayList<>();
         long pageAge = now.getEpochSecond() - data.getLong("currentTime") / 1000;
-        boolean fresh = pageAge >= -120 && pageAge <= 180;
+        boolean fresh = live && pageAge >= -120 && pageAge <= 180;
         JSONArray lines = data.optJSONArray("transports");
         for (int i = 0; lines != null && i < lines.length(); i++) {
             JSONObject line = lines.getJSONObject(i);

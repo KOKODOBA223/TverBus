@@ -30,6 +30,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -86,14 +87,14 @@ final class BeaconLocation {
     static JSONObject request(JSONArray wifi, JSONArray cells) throws JSONException, NoSignalsException {
         if (wifi.length() < 2 && cells.length() == 0) throw new NoSignalsException();
         JSONObject result = new JSONObject().put("considerIp", false)
-                .put("fallbacks", new JSONObject().put("ipf", false).put("lacf", false));
+                .put("fallbacks", new JSONObject().put("ipf", false).put("lacf", cells.length() > 0));
         if (wifi.length() >= 2) result.put("wifiAccessPoints", wifi);
         if (cells.length() > 0) result.put("cellTowers", cells);
         return result;
     }
 
     static Estimate estimate(JSONObject response) throws JSONException {
-        if (response.has("fallback") && !response.isNull("fallback")) return null;
+        if (!response.isNull("fallback") && !"lacf".equals(response.optString("fallback"))) return null;
         JSONObject point = response.getJSONObject("location");
         double latitude = point.getDouble("lat");
         double longitude = point.getDouble("lng");
@@ -155,7 +156,7 @@ final class BeaconLocation {
                 && !"00:00:00:00:00:00".equals(mac) && (Integer.parseInt(mac.substring(0, 2), 16) & 3) == 0;
     }
 
-    private static JSONArray cellTowers(Context context) throws JSONException {
+    private static JSONArray cellTowers(Context context) throws JSONException, InterruptedException {
         JSONArray cells = new JSONArray();
         TelephonyManager manager = context.getSystemService(TelephonyManager.class);
         if (manager == null) return cells;
@@ -165,6 +166,30 @@ final class BeaconLocation {
         } catch (SecurityException | UnsupportedOperationException unavailable) {
             return cells;
         }
+        cells = cellTowers(available);
+        if (cells.length() > 0 || Build.VERSION.SDK_INT < 29) return cells;
+        try {
+            CountDownLatch updated = new CountDownLatch(1);
+            AtomicReference<List<CellInfo>> refreshed = new AtomicReference<>();
+            manager.requestCellInfoUpdate(Runnable::run, new TelephonyManager.CellInfoCallback() {
+                @Override public void onCellInfo(List<CellInfo> info) {
+                    refreshed.set(info);
+                    updated.countDown();
+                }
+
+                @Override public void onError(int errorCode, Throwable detail) {
+                    updated.countDown();
+                }
+            });
+            if (updated.await(4, TimeUnit.SECONDS)) return cellTowers(refreshed.get());
+        } catch (SecurityException | UnsupportedOperationException unavailable) {
+            return cells;
+        }
+        return cells;
+    }
+
+    private static JSONArray cellTowers(List<CellInfo> available) throws JSONException {
+        JSONArray cells = new JSONArray();
         if (available == null) return cells;
         List<CellInfo> ordered = new ArrayList<>(available);
         ordered.sort(Comparator.comparing(CellInfo::isRegistered).reversed());

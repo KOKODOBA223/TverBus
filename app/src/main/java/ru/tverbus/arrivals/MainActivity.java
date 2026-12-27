@@ -18,6 +18,9 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.location.Location;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -58,6 +61,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.time.LocalDate;
 import java.time.Instant;
 import java.time.Duration;
 import java.time.ZoneId;
@@ -136,6 +140,11 @@ public final class MainActivity extends Activity {
     private final Runnable refreshVehiclesLater = this::refreshVehicleLayers;
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
+            long minute = Instant.now().getEpochSecond() / 60;
+            if (minute != currentMinute && scheduledChoices && currentChooser != null && choices != null) {
+                showRouteChoices(currentChooser);
+            }
+            currentMinute = minute;
             render();
             main.postDelayed(this, 5_000);
         }
@@ -150,7 +159,6 @@ public final class MainActivity extends Activity {
     private final Runnable themeCheck = this::refreshTheme;
     private String mapPageUrl;
     private String savedMapCamera;
-    private boolean restoringMapCamera;
     private boolean restoreMapTrip;
     private long restoreChooserId = -1;
     private Favorites favorites;
@@ -196,6 +204,30 @@ public final class MainActivity extends Activity {
     private List<Route> choices;
     private YandexStop chooserYandex;
     private final Map<Source, Map<String, Result>> choiceForecasts = new EnumMap<>(Source.class);
+    private volatile TransitNetwork network;
+    private ScheduleStore schedules;
+    private ConnectivityManager connectivity;
+    private volatile boolean online;
+    private final ExecutorService scheduleWorker = Executors.newSingleThreadExecutor();
+    private final Map<Source, TextView> sourceHeadings = new EnumMap<>(Source.class);
+    private long currentMinute = -1;
+    private boolean scheduledChoices;
+    private boolean choiceDaySaved;
+    private Map<Source, Result> savedPlans = Collections.emptyMap();
+    private Result planned;
+    private RouteChooser currentChooser;
+    private boolean scheduledBoard;
+    private Future<?> latestSchedule;
+    private final ConnectivityManager.NetworkCallback connectionChanges = new ConnectivityManager.NetworkCallback() {
+        @Override public void onCapabilitiesChanged(Network changed, NetworkCapabilities capabilities) {
+            main.post(MainActivity.this::updateNetwork);
+        }
+
+        @Override public void onLost(Network lost) {
+            main.post(MainActivity.this::updateNetwork);
+        }
+    };
+
     private boolean active;
     private boolean showBoard;
     private boolean locationRequested;
@@ -203,7 +235,6 @@ public final class MainActivity extends Activity {
     private int queryRequest;
     private volatile int vehicleGeneration;
     private boolean fitFavoritesOnLoad;
-    private int cameraRevision;
     private int pending;
     private long lastRefresh;
     private Stop stop;
@@ -229,18 +260,18 @@ public final class MainActivity extends Activity {
         mapPageUrl = MAP_URL + (darkTheme ? "?theme=dark" : "");
         if (darkTheme) setTheme(R.style.AppThemeDark);
         super.onCreate(state);
+        schedules = ScheduleStore.open(this);
+        connectivity = getSystemService(ConnectivityManager.class);
+        online = hasInternet();
         Configuration window = getResources().getConfiguration();
         layoutScale = Math.max(0.85f, Math.min(1f, Math.min(window.screenWidthDp / 380f,
                 window.screenHeightDp / 600f)));
         compactMapToolbar = window.screenWidthDp < 360 * Math.max(1f, window.fontScale);
         if (state != null) {
             savedMapCamera = state.getString("mapCamera");
-            restoringMapCamera = savedMapCamera != null;
             restoreMapTrip = state.getBoolean("mapTrip");
             restoreChooserId = state.getLong("chooserId", -1);
         }
-        if (savedMapCamera == null) savedMapCamera = preferences.getString("map_viewport", null);
-        restoringMapCamera = savedMapCamera != null;
         favorites = new Favorites(preferences);
         savedTrips = favorites.entries();
         FrameLayout root = new FrameLayout(this);
@@ -281,9 +312,12 @@ public final class MainActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         active = true;
+        connectivity.registerDefaultNetworkCallback(connectionChanges);
+        updateNetwork();
         refreshTheme();
         if (themeRecreating) return;
-        main.post(checkForUpdates);
+        if (scheduledChoices && currentChooser != null && network != null) readCurrentChoices();
+        if (online) main.post(checkForUpdates);
         main.post(ticker);
         if (hasArrivalScreen()) refresh(null);
         if (!showBoard) {
@@ -295,6 +329,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStop() {
         active = false;
+        connectivity.unregisterNetworkCallback(connectionChanges);
         cancelNetworkLocation();
         suspendVehicleLayers();
         stopLocating();
@@ -314,6 +349,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        scheduleWorker.shutdownNow();
         workers.shutdownNow();
         walkingWorker.shutdownNow();
         vehicleWorkers.shutdownNow();
@@ -323,6 +359,237 @@ public final class MainActivity extends Activity {
         ((android.view.ViewGroup) map.getParent()).removeView(map);
         map.destroy();
         super.onDestroy();
+    }
+
+    private boolean hasInternet() {
+        NetworkCapabilities caps = connectivity.getNetworkCapabilities(connectivity.getActiveNetwork());
+        return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    }
+
+    private void publishConnectivity() {
+        if (mapReady) map.evaluateJavascript("setTransitOnline(" + online + ")", null);
+        if (!stops.isEmpty()) {
+            mapStatus.setText("Офлайн · схема остановок и маршрутов");
+            mapStatus.setVisibility(online ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    private void updateNetwork() {
+        if (!active || isDestroyed()) return;
+        boolean connected = hasInternet();
+        if (connected == online) return;
+        online = connected;
+        publishConnectivity();
+        results.clear();
+        lastRefresh = 0;
+        pending = 0;
+        ++queryRequest;
+        ++routeLineRequest;
+        routeLineStarted = false;
+        routeLineLoading = false;
+        favoriteLines.clear();
+        restartFavoriteLayers(false);
+        if (choosingStop != null && currentChooser != null) {
+            chooseRoute(choosingStop);
+        } else if (mapEta != null) {
+            loadRouteLine(null, null);
+        }
+        if (hasArrivalScreen()) refresh(null);
+        if (online) saveFavoriteSchedules();
+    }
+
+    private void readCurrentChoices() {
+        Stop selected = choosingStop;
+        int request = selectionRequest;
+        workers.execute(() -> {
+            Instant now = Instant.now();
+            Timetable table = schedules.read(network, selected.id(), now);
+            Map<Source, Map<String, Result>> saved = schedules.layers(network, selected.id(), table, now)
+                    .forecasts(now);
+            main.post(() -> {
+                if (!isChoosing(request) || !scheduledChoices || currentChooser == null) return;
+                choiceForecasts.clear();
+                choiceForecasts.putAll(saved);
+                choiceDaySaved = table.hasToday();
+                showRouteChoices(currentChooser);
+            });
+        });
+    }
+
+    private void saveFavoriteSchedules() {
+        Set<Long> platforms = new LinkedHashSet<>();
+        for (Favorites.Entry entry : savedTrips) platforms.add(entry.stop().id());
+        for (long id : platforms) cachePlatform(id);
+    }
+
+    private void cachePlatform(long id) {
+        if (!online || network == null) return;
+        scheduleWorker.execute(() -> {
+            LocalDate today = ScheduleStore.today();
+            for (int offset : new int[]{0, 1, -1}) {
+                if (!online || Thread.currentThread().isInterrupted()) return;
+                if (offset == -1 && Instant.now().atZone(Timetable.TVER).getHour() >= 5) continue;
+                try {
+                    if (schedules.save(id, today.plusDays(offset))) {
+                        main.post(() -> {
+                            if (isDestroyed() || !active) return;
+                            if (hasArrivalScreen() && stop.id() == id) readPlanned(stop, route, queryRequest);
+                            if (scheduledChoices && choosingStop != null && choosingStop.id() == id
+                                    && currentChooser != null) readCurrentChoices();
+                        });
+                    }
+                } catch (IOException | JSONException | android.database.sqlite.SQLiteException unavailable) {
+                    // Retain every previously committed service date.
+                    return;
+                }
+            }
+        });
+    }
+
+    private void loadSavedTimes(Stop selected, String number, int request) {
+        if (network == null) {
+            planned = Arrivals.unavailable("Загружаем справочник…");
+            return;
+        }
+        if (online) {
+            cachePlatform(selected.id());
+            cacheTerminal(selected, number);
+        }
+        readPlanned(selected, number, request);
+    }
+
+    private void cacheTerminal(Stop selected, String number) {
+        boolean atOrigin = network.routes(selected.id()).stream().anyMatch(variant ->
+                Arrivals.sameName(number, variant.number()) && !variant.stops().isEmpty()
+                        && variant.stops().get(0).equals(new Coordinate(selected.lat(), selected.lng())));
+        if (!atOrigin) return;
+        scheduleWorker.execute(() -> {
+            try {
+                Instant now = Instant.now();
+                if (!online || schedules.hasPlan(selected.id(), number, Source.BUSTIME, now)) return;
+                Result times = Bustime.terminalPlan(selected, number);
+                schedules.savePlan(selected.id(), number, Source.BUSTIME, times, now);
+                if (!times.times().isEmpty()) main.post(() -> {
+                    if (!isDestroyed() && active && hasArrivalScreen() && stop.id() == selected.id()
+                            && number.equals(route)) readPlanned(stop, route, queryRequest);
+                });
+            } catch (IOException | JSONException | android.database.sqlite.SQLiteException unavailable) {
+                // Scheduled departures from other sources can still be displayed.
+            }
+        });
+    }
+
+    private void readPlanned(Stop selected, String number, int request) {
+        if (latestSchedule != null) latestSchedule.cancel(false);
+        latestSchedule = workers.submit(() -> {
+            Instant now = Instant.now();
+            Timetable table = schedules.read(network, selected.id(), now);
+            Map<Source, Result> stored = schedules.layers(network, selected.id(), table, now).forRoute(number);
+            Result saved = stored.getOrDefault(Source.VOLGA, Arrivals.unavailable(table.status()));
+            main.post(() -> {
+                if (isDestroyed() || request != queryRequest || !hasArrivalScreen()) return;
+                savedPlans = stored;
+                planned = saved;
+                render();
+            });
+        });
+    }
+
+    private void showOfflineData() {
+        TransitNetwork catalog = network;
+        if (catalog == null) {
+            Toast.makeText(this, "Подождите загрузки остановок", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Sheet sheet = sheet("Расписание офлайн", "Тверь · остановок с рейсами — " + catalog.downloadStops(false).size());
+        TextView progress = text("Проверяем сохранённые даты…", 15, colors.ink(), true);
+        add(sheet.body(), progress, 2);
+        add(sheet.body(), text("По умолчанию загружаются только остановки Твери. "
+                + "Чтобы сохранить расписание до Бурашево и других конечных за городом, включите пригород. "
+                + "Открытые и избранные остановки сохраняются отдельно на сегодня и завтра. "
+                + "Яндекс и Bustime используют свои сохранённые рейсы, а при их отсутствии — план Волги. Загрузка идёт в фоне, её можно продолжить после обрыва.",
+                14, colors.muted(), false), 8);
+        CheckBox region = new CheckBox(this);
+        region.setText("Включить пригородные остановки");
+        region.setTextColor(colors.ink());
+        add(sheet.body(), region, 6);
+        CheckBox wifi = new CheckBox(this);
+        wifi.setText("Только через безлимитную сеть");
+        wifi.setTextColor(colors.ink());
+        wifi.setChecked(true);
+        add(sheet.body(), wifi, 6);
+        Button city = button("Сегодня и завтра", HERO, WHITE);
+        Button week = button("На 7 дней");
+        Button pause = button("Приостановить загрузку");
+        addSheetAction(sheet, city);
+        addSheetAction(sheet, week);
+        addSheetAction(sheet, pause);
+        int[] revision = {0};
+        Runnable counts = new Runnable() {
+            @Override public void run() {
+                if (!sheet.dialog().isShowing() || isDestroyed()) return;
+                android.app.job.JobInfo job = ScheduleDownload.pending(MainActivity.this);
+                boolean running = job != null;
+                if (running) region.setChecked(ScheduleDownload.includesSuburbs(job));
+                region.setEnabled(!running);
+                Set<Long> scope = catalog.downloadStops(region.isChecked());
+                int generation = ++revision[0];
+                city.setVisibility(running ? View.GONE : View.VISIBLE);
+                week.setVisibility(running ? View.GONE : View.VISIBLE);
+                wifi.setVisibility(running ? View.GONE : View.VISIBLE);
+                pause.setVisibility(running ? View.VISIBLE : View.GONE);
+                workers.execute(() -> {
+                    LocalDate day = ScheduleStore.today();
+                    StringBuilder report = new StringBuilder();
+                    try {
+                        int days = running ? job.getExtras().getInt("days", 2) : 7;
+                        for (int i = 0; i < days; i++) {
+                            Set<Long> saved = schedules.savedStops(day.plusDays(i));
+                            saved.retainAll(scope);
+                            if (i > 1 && saved.isEmpty() && !running) continue;
+                            String label = i == 0 ? "Сегодня" : i == 1 ? "Завтра"
+                                    : DateTimeFormatter.ofPattern("dd.MM").format(day.plusDays(i));
+                            if (report.length() > 0) report.append('\n');
+                            report.append(label).append(" · ").append(saved.size()).append(" из ")
+                                    .append(scope.size()).append(" остановок");
+                        }
+                    } catch (android.database.sqlite.SQLiteException unavailable) {
+                        report.setLength(0);
+                        report.append("Не удалось прочитать расписание");
+                    }
+                    main.post(() -> {
+                        if (isDestroyed() || !sheet.dialog().isShowing() || generation != revision[0]) return;
+                        progress.setText(report.toString());
+                        main.postDelayed(this, 3_000);
+                    });
+                });
+            }
+        };
+        region.setOnClickListener(view -> {
+            main.removeCallbacks(counts);
+            counts.run();
+        });
+        View.OnClickListener start = view -> {
+            if (!ScheduleDownload.start(this, view == week ? 7 : 2, wifi.isChecked(), region.isChecked())) {
+                Toast.makeText(this, "Не удалось запланировать загрузку", Toast.LENGTH_LONG).show();
+            }
+            main.removeCallbacks(counts);
+            main.post(counts);
+        };
+        city.setOnClickListener(start);
+        week.setOnClickListener(start);
+        pause.setOnClickListener(view -> {
+            ScheduleDownload.cancel(this);
+            main.removeCallbacks(counts);
+            main.post(counts);
+        });
+        sheet.dialog().setOnDismissListener(dialog -> {
+            main.removeCallbacks(counts);
+            if (!isDestroyed() && active && hasArrivalScreen()) refresh(null);
+        });
+        showSheet(sheet);
+        counts.run();
     }
 
     private void buildMap() {
@@ -365,7 +632,7 @@ public final class MainActivity extends Activity {
                 new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL));
         showFavoriteRoutes.setOnCheckedChangeListener((view, checked) -> {
             preferences.edit().putBoolean("map_favorite_routes", checked).apply();
-            restartFavoriteLayers();
+            restartFavoriteLayers(true);
             if (checked) {
                 enableDefaultFavoriteSource();
                 if (savedTrips.isEmpty()) {
@@ -377,8 +644,10 @@ public final class MainActivity extends Activity {
         Button theme = button(themeButtonLabel());
         theme.setOnClickListener(view -> chooseTheme(theme));
         LinearLayout vehicleControls = column();
-        vehicleControls.setVisibility(View.GONE);
-        add(heading, vehicleControls, 0);
+        ScrollView settingsScroll = cappedScroll(0.52f);
+        settingsScroll.addView(vehicleControls, new ScrollView.LayoutParams(-1, -2));
+        settingsScroll.setVisibility(View.GONE);
+        add(heading, settingsScroll, 0);
         addVehicleControls(vehicleControls);
         add(vehicleControls, theme, 4);
         CheckBox approaching = new CheckBox(this);
@@ -399,9 +668,12 @@ public final class MainActivity extends Activity {
         networkLocationButton = button("Найти по Wi-Fi и вышкам");
         networkLocationButton.setOnClickListener(view -> confirmNetworkLocation());
         add(vehicleControls, networkLocationButton, 4);
+        Button offlineData = button("Расписание офлайн");
+        offlineData.setOnClickListener(view -> showOfflineData());
+        add(vehicleControls, offlineData, 4);
         layers.setOnClickListener(view -> {
-            boolean expand = vehicleControls.getVisibility() != View.VISIBLE;
-            vehicleControls.setVisibility(expand ? View.VISIBLE : View.GONE);
+            boolean expand = settingsScroll.getVisibility() != View.VISIBLE;
+            settingsScroll.setVisibility(expand ? View.VISIBLE : View.GONE);
             layers.setContentDescription(expand ? "Закрыть настройки" : "Открыть настройки");
             if (expand) checkMicroRelease(false);
         });
@@ -478,13 +750,12 @@ public final class MainActivity extends Activity {
             @Override public void onPageFinished(WebView view, String url) {
                 if (mapPageUrl.equals(url)) {
                     mapReady = true;
+                    publishConnectivity();
                     map.evaluateJavascript("setApproaching(" + approaching.isChecked() + ")", null);
-                    boolean keepCamera = restoringMapCamera || savedMapCamera != null;
                     if (savedMapCamera != null) {
                         map.evaluateJavascript("restoreMapCamera(" + savedMapCamera + ")", null);
                         savedMapCamera = null;
                     }
-                    fitFavoritesOnLoad |= !keepCamera && showFavoriteRoutes.isChecked() && cameraRevision == 0;
                     publishStops();
                     startMapLocation();
                     publishCitySearch(citySearchStops != null);
@@ -600,7 +871,6 @@ public final class MainActivity extends Activity {
             toggles.addView(toggle, params);
             toggle.setOnCheckedChangeListener((view, checked) -> {
                 styleSourceToggle(toggle, source);
-                cameraRevision++;
                 fitFavoritesOnLoad = false;
                 preferences.edit().putBoolean("map_vehicles_" + source.name(), checked).apply();
                 if (!checked) {
@@ -638,7 +908,7 @@ public final class MainActivity extends Activity {
     private void refreshVehicleLayers() {
         main.removeCallbacks(refreshVehiclesLater);
         renderVehicleStatus();
-        if (!active || showBoard || !mapReady
+        if (!online || !active || showBoard || !mapReady
                 || vehicleSwitches.values().stream().noneMatch(CheckBox::isChecked)) return;
 
         Map<String, List<Stop>> targets = favoriteRouteGroups();
@@ -813,6 +1083,12 @@ public final class MainActivity extends Activity {
 
     private void renderVehicleStatus() {
         if (vehicleStatus == null) return;
+        if (!online) {
+            boolean selected = vehicleSwitches.values().stream().anyMatch(CheckBox::isChecked);
+            vehicleStatus.setText("Офлайн · время по плану, позиции автобусов недоступны");
+            vehicleStatus.setVisibility(selected ? View.VISIBLE : View.GONE);
+            return;
+        }
         boolean any = vehicleSwitches.values().stream().anyMatch(CheckBox::isChecked);
         boolean favoritesShown = showFavoriteRoutes.isChecked();
         Map<String, List<Stop>> groups = favoriteRouteGroups();
@@ -840,13 +1116,6 @@ public final class MainActivity extends Activity {
             else status.append("…");
         }
         vehicleStatus.setText(status);
-    }
-
-    private void centerVehicleRoute() {
-        if (mapReady && stop != null && !showFavoriteRoutes.isChecked()
-                && vehicleSwitches.values().stream().anyMatch(CheckBox::isChecked)) {
-            map.evaluateJavascript("showRouteStop(" + stop.lat() + "," + stop.lng() + ")", null);
-        }
     }
 
     private void buildBoard() {
@@ -993,6 +1262,7 @@ public final class MainActivity extends Activity {
             add(item, detail, 3);
             rows.add(new ArrivalRow(item, waiting, clock, detail));
         }
+        sourceHeadings.put(source, label);
         cards.put(source, new SourceCard(status, arrivals, rows, toggle));
     }
 
@@ -1198,21 +1468,55 @@ public final class MainActivity extends Activity {
     private void searchCityRoute() {
         EditText input = new EditText(this);
         input.setSingleLine(true);
-        input.setHint("Например, 55");
+        input.setHint("№ автобуса или название остановки");
         if (citySearchRoute != null) input.setText(citySearchRoute);
         android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
-                .setTitle("Поиск автобуса по Твери").setView(input)
+                .setTitle("Поиск по Твери").setView(input)
                 .setNegativeButton("Отмена", null).setPositiveButton("Найти", null).create();
         dialog.show();
         dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String number = input.getText().toString().trim();
             if (!number.matches("[0-9]{1,4}[а-яА-ЯёЁa-zA-Z]{0,3}")) {
-                input.setError("Введите номер автобуса");
+                if (number.length() >= 2 && network != null) {
+                    dialog.dismiss();
+                    searchPlatform(number);
+                    return;
+                }
+                input.setError("Введите номер или часть названия остановки");
                 return;
             }
             dialog.dismiss();
             findCityRoute(number);
         });
+    }
+
+    private void searchPlatform(String query) {
+        Sheet sheet = sheet("Остановки", query);
+        String term = query.toLowerCase(Locale.ROOT).replace('ё', 'е');
+        List<Stop> matches = new ArrayList<>();
+        for (Stop item : stops.values()) {
+            if (item.name().toLowerCase(Locale.ROOT).replace('ё', 'е').contains(term)) matches.add(item);
+        }
+        matches.sort(java.util.Comparator.comparing(Stop::name).thenComparing(Stop::address));
+        if (matches.isEmpty()) add(sheet.body(), text("Остановки не найдены", 15, colors.ink(), false), 0);
+        for (Stop platform : matches) {
+            Set<String> numbers = new java.util.TreeSet<>(MainActivity::compareRouteNumbers);
+            for (Route variant : network.routes(platform.id())) numbers.add(variant.number());
+            Button pick = button(platform.name() + (platform.address().isEmpty() ? "" : "\n" + platform.address())
+                    + (numbers.isEmpty() ? "" : "\n№ " + String.join(", ", numbers)));
+            pick.setSingleLine(false);
+            pick.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            pick.setOnClickListener(view -> {
+                sheet.dialog().dismiss();
+                if (showBoard) openMap();
+                clearCitySearch.performClick();
+                closeRoutePanel();
+                map.evaluateJavascript("focusPlatform(" + platform.id() + ")", null);
+                chooseRoute(platform);
+            });
+            add(sheet.body(), pick, 5);
+        }
+        showSheet(sheet);
     }
 
     private void setCitySearchBusy(boolean busy) {
@@ -1226,9 +1530,9 @@ public final class MainActivity extends Activity {
         int request = ++citySearchRequest;
         setCitySearchBusy(true);
         workers.execute(() -> {
-            Set<Long> matches = null;
+            Set<Long> matches = network == null ? null : network.find(number);
             try {
-                matches = Arrivals.routeStopsInTver(number);
+                if (online && (matches == null || matches.isEmpty())) matches = Arrivals.routeStopsInTver(number);
             } catch (IOException | JSONException unavailable) {
                 // Keep the previous search if the provider is unavailable.
             }
@@ -1263,45 +1567,50 @@ public final class MainActivity extends Activity {
     private void loadStops(boolean restore) {
         if (loadingStops) return;
         loadingStops = true;
-        int initialCamera = cameraRevision;
         mapStatus.setText("Загружаем остановки…");
         mapStatus.setVisibility(View.VISIBLE);
         mapRetry.setVisibility(View.GONE);
         workers.execute(() -> {
-            List<Stop> loaded = null;
             try {
-                loaded = Arrivals.stops();
-            } catch (IOException | JSONException ignored) {
-                // The passenger can retry the request from the map.
+                network = TransitNetwork.read(getAssets().open("tver-network.json"));
+            } catch (IOException | JSONException brokenAsset) {
+                // A failed asset read can still use the operator's online list.
             }
-            List<Stop> response = loaded;
+            List<Stop> response = network == null ? Collections.emptyList() : network.stops();
+            if (response.isEmpty() && online) {
+                try {
+                    response = Arrivals.stops();
+                } catch (IOException | JSONException ignored) {
+                    // Show the existing retry control.
+                }
+            }
+            List<Stop> loaded = response;
             main.post(() -> {
                 if (isDestroyed()) return;
                 loadingStops = false;
-                if (response == null || response.isEmpty()) {
+                if (loaded.isEmpty()) {
                     mapStatus.setText("Остановки не загрузились. Проверьте подключение.");
                     mapRetry.setVisibility(View.VISIBLE);
                     return;
                 }
-                for (Stop item : response) stops.put(item.id(), item);
-                mapStatus.setVisibility(View.GONE);
+                for (Stop item : loaded) stops.put(item.id(), item);
+                publishConnectivity();
+                if (online) saveFavoriteSchedules();
+                if (hasArrivalScreen()) refresh(null);
+                loadFavoriteLines();
                 citySearchButton.setEnabled(true);
                 publishStops();
                 Stop saved = stops.get(preferences.getLong("platform", -1));
                 String number = preferences.getString("routeNumber", "");
-                if (saved != null && !number.isEmpty() && stop == null) {
+                boolean restoreSelection = restore || restoreMapTrip || restoreChooserId != -1;
+                if (saved != null && !number.isEmpty() && stop == null
+                        && (restoreSelection || network == null || network.inCity(saved.id()))) {
                     if (restore && !locationRequested && choosingStop == null && !showBoard) {
                         openBoard(saved, number, null);
                     } else {
                         suspendVehicleLayers();
                         stop = saved;
                         route = number;
-                        boolean keepInitialFraming = !restoringMapCamera && initialCamera == cameraRevision
-                                && !locationRequested;
-                        if (keepInitialFraming) {
-                            fitFavoritesOnLoad = showFavoriteRoutes.isChecked();
-                            centerVehicleRoute();
-                        }
                         if (choosingStop == null && restoreMapTrip) showMapTrip(null, null);
                         else loadRouteLine(null, null);
                         refreshVehicleLayers();
@@ -1310,7 +1619,6 @@ public final class MainActivity extends Activity {
                 Stop chooser = stops.get(restoreChooserId);
                 restoreChooserId = -1;
                 if (chooser != null && !showBoard && choosingStop == null) chooseRoute(chooser);
-                restoringMapCamera = false;
             });
         });
     }
@@ -1327,7 +1635,7 @@ public final class MainActivity extends Activity {
                 // A single malformed coordinate should not hide the other stops.
             }
         }
-        map.evaluateJavascript("setStops(" + rows + ")", null);
+        map.evaluateJavascript("setStops(" + rows + "," + (network == null ? "[]" : network.linesJson()) + ")", null);
         publishRouteLine();
     }
 
@@ -1375,11 +1683,11 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface public void saveViewport(double lat, double lng, int zoom) {
-            if (Arrivals.coordinate(lat, lng) == null || zoom < 11 || zoom > 19) return;
+            if (Arrivals.coordinate(lat, lng) == null || zoom < 8 || zoom > 19) return;
             main.post(() -> {
                 if (showBoard || isDestroyed()) return;
                 String viewport = "{\"lat\":" + lat + ",\"lng\":" + lng + ",\"zoom\":" + zoom + "}";
-                preferences.edit().putString("map_viewport", viewport).apply();
+                savedMapCamera = viewport;
             });
         }
 
@@ -1421,6 +1729,8 @@ public final class MainActivity extends Activity {
         choices = null;
         chooserYandex = null;
         choiceForecasts.clear();
+        scheduledChoices = false;
+        choiceDaySaved = false;
         RouteChooser chooser;
         if (showBoard) {
             if (boardRouteSheet == null) {
@@ -1445,19 +1755,26 @@ public final class MainActivity extends Activity {
             revealRoutePanel();
             publishRouteLine();
         }
+        currentChooser = chooser;
         chooser.status().setText("Загружаем маршруты…");
         chooser.status().setVisibility(View.VISIBLE);
         chooser.rows().removeAllViews();
         chooser.scroll().scrollTo(0, 0);
-
+        if (online) cachePlatform(selected.id());
         workers.execute(() -> {
             List<Route> loaded = null;
-            try {
-                loaded = Arrivals.volgaRoutes(selected);
-            } catch (IOException | JSONException ignored) {
-                // Show a clear status if the operator is unreachable.
+            if (online) {
+                try {
+                    loaded = Arrivals.volgaRoutes(selected);
+                } catch (IOException | JSONException ignored) {
+                    // The city index also covers platforms never selected before.
+                }
             }
-            List<Route> response = loaded;
+            boolean local = loaded == null || !online;
+            Timetable saved = local && network != null ? schedules.read(network, selected.id(), Instant.now()) : null;
+            List<Route> response = saved == null ? loaded : saved.routes(network, selected.id());
+            Map<Source, Map<String, Result>> schedulesBySource = saved == null ? Collections.emptyMap()
+                    : schedules.layers(network, selected.id(), saved, Instant.now()).forecasts(Instant.now());
             main.post(() -> {
                 if (!isChoosing(request)) return;
                 if (response == null) {
@@ -1467,6 +1784,8 @@ public final class MainActivity extends Activity {
                     add(chooser.rows(), retry, 4);
                     return;
                 }
+                scheduledChoices = local;
+                choiceDaySaved = saved != null && saved.hasToday();
                 choices = response;
                 if (choices.isEmpty()) {
                     chooser.status().setText("Для этой остановки пока нет маршрутов");
@@ -1479,7 +1798,8 @@ public final class MainActivity extends Activity {
                 Map<String, Result> volga = new HashMap<>();
                 Instant now = Instant.now();
                 for (String number : numbers) volga.put(number, Arrivals.volga(choices, number, now));
-                choiceForecasts.put(Source.VOLGA, volga);
+                if (local) choiceForecasts.putAll(schedulesBySource);
+                else choiceForecasts.put(Source.VOLGA, volga);
                 if (openSearchResult && !showBoard && citySearchRoute != null && containsCitySearchStop(selected.id())) {
                     for (String number : numbers) {
                         if (Arrivals.sameName(number, citySearchRoute)) {
@@ -1489,7 +1809,7 @@ public final class MainActivity extends Activity {
                     }
                 }
                 showRouteChoices(chooser);
-                loadChoiceForecasts(selected, request, numbers, chooser);
+                if (!local) loadChoiceForecasts(selected, request, numbers, chooser);
             });
         });
     }
@@ -1506,7 +1826,10 @@ public final class MainActivity extends Activity {
             try {
                 data = Arrivals.yandexStop(cachedId == null ? Arrivals.findYandexStop(selected) : cachedId);
                 Instant now = Instant.now();
-                for (String number : numbers) forecasts.put(number, data.forecast(number, now));
+                for (String number : numbers) {
+                    forecasts.put(number, data.forecast(number, now));
+                    schedules.rememberYandex(selected.id(), number, data, now);
+                }
             } catch (IOException | JSONException ignored) {
                 // Leave unavailable forecasts blank.
             }
@@ -1568,7 +1891,9 @@ public final class MainActivity extends Activity {
             int order = left.nearest().compareTo(right.nearest());
             return order == 0 ? compareRouteNumbers(left.number(), right.number()) : order;
         });
-        chooser.status().setText(choiceForecasts.size() == Source.values().length
+        chooser.status().setText(scheduledChoices
+                ? (choiceDaySaved ? "По расписанию · сначала ближайшие" : "Расписание на сегодня не сохранено")
+                : choiceForecasts.size() == Source.values().length
                 ? "Сначала ближайшие" : "Загружаем прогнозы…");
         comparisonStatus = comparingRoutes ? chooser.status() : null;
         renderRouteComparison(Instant.now());
@@ -1584,7 +1909,7 @@ public final class MainActivity extends Activity {
         for (RouteChoice item : sorted) {
             boolean current = stop != null && stop.id() == choosingStop.id() && item.number().equals(route);
             TextView eta = etaView();
-            eta.setText(etaText(item.times(), now));
+            eta.setText(scheduledChoices ? plannedEta(item.times(), now) : etaText(item.times(), now));
             LinearLayout choice = tripTile(item.number(), item.direction(), "", current, eta);
             choice.setOnClickListener(view -> {
                 if (showBoard) openBoard(choosingStop, item.number(), choices);
@@ -1655,6 +1980,11 @@ public final class MainActivity extends Activity {
         eta.setBackground(shape(ETA_PANEL, 8));
         eta.setPadding(dp(6), dp(4), dp(6), dp(4));
         return eta;
+    }
+
+    private static CharSequence plannedEta(Map<Source, Time> times, Instant now) {
+        if (times.isEmpty()) return "По плану · —";
+        return etaText(times, now);
     }
 
     private static CharSequence etaText(Map<Source, Time> times, Instant now) {
@@ -1980,6 +2310,8 @@ public final class MainActivity extends Activity {
     private void setTrip(Stop selected, String number) {
         if (stop == null || stop.id() != selected.id() || !number.equals(route)) {
             results.clear();
+            planned = null;
+            savedPlans = Collections.emptyMap();
             lastRefresh = 0;
             routeLineStarted = false;
             routeLineLoading = false;
@@ -2039,6 +2371,7 @@ public final class MainActivity extends Activity {
         if (sheet != null) sheet.dialog().dismiss();
         selectionRequest++;
         choosingStop = null;
+        currentChooser = null;
         comparisonStatus = null;
         comparingRoutes = false;
         comparedRoutes.clear();
@@ -2077,9 +2410,10 @@ public final class MainActivity extends Activity {
     private void favoriteTripsChanged() {
         boolean firstSaved = savedTrips.isEmpty();
         savedTrips = favorites.entries();
+        if (online) saveFavoriteSchedules();
         favoriteLines.clear();
         if (!showFavoriteRoutes.isChecked()) return;
-        restartFavoriteLayers();
+        restartFavoriteLayers(true);
         if (firstSaved) enableDefaultFavoriteSource();
     }
 
@@ -2089,7 +2423,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void restartFavoriteLayers() {
+    private void restartFavoriteLayers(boolean fitRequested) {
         favoriteLineGeneration++;
         if (loadingFavoriteLines != null) {
             loadingFavoriteLines.cancel(true);
@@ -2097,13 +2431,14 @@ public final class MainActivity extends Activity {
         }
         favoriteLines.values().removeIf(line -> line.paths().length() == 0);
         suspendVehicleLayers();
-        fitFavoritesOnLoad = showFavoriteRoutes.isChecked();
+        fitFavoritesOnLoad = fitRequested && showFavoriteRoutes.isChecked();
         publishRouteLine();
         loadFavoriteLines();
         refreshVehicleLayers();
     }
 
     private void loadFavoriteLines() {
+        if (loadingStops || (!online && network == null)) return;
         if (!active || showBoard || !mapReady || !showFavoriteRoutes.isChecked() || loadingFavoriteLines != null) return;
         Map<String, List<Stop>> missing = favoriteRouteGroups();
         if (missing.isEmpty()) return;
@@ -2135,8 +2470,9 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private static FavoriteLine loadFavoriteLine(String number, List<Stop> platforms,
+    private FavoriteLine loadFavoriteLine(String number, List<Stop> platforms,
             Map<Long, String> knownYandexIds, Map<Long, YandexStop> yandexPages, Map<Long, List<Route>> volgaPages) {
+        if (!online && network != null) return new FavoriteLine(network.diagram(platforms, number));
         Map<String, YandexBranch> branches = new LinkedHashMap<>();
         Set<String> boarding = new LinkedHashSet<>();
         Map<Long, Route> operator = new LinkedHashMap<>();
@@ -2169,8 +2505,10 @@ public final class MainActivity extends Activity {
                 // Keep the geometry already loaded for other routes and platforms.
             }
         }
-        return new FavoriteLine(RouteGeometry.plan(new YandexLine(new ArrayList<>(branches.values()), boarding),
-                new ArrayList<>(operator.values()), number));
+        RouteGeometry.Plan line = RouteGeometry.plan(new YandexLine(new ArrayList<>(branches.values()), boarding),
+                new ArrayList<>(operator.values()), number);
+        if (line.paths().isEmpty() && network != null) line = network.diagram(platforms, number);
+        return new FavoriteLine(line);
     }
 
     private void fitFavoriteView() {
@@ -2193,6 +2531,10 @@ public final class MainActivity extends Activity {
         Stop selected = stop;
         String number = route;
         String id = yandexIds.get(selected.id());
+        if (!online && network != null) {
+            applyLine(request, network.diagram(Collections.singletonList(selected), number));
+            return;
+        }
         workers.execute(() -> {
             YandexLine line = new YandexLine(Collections.emptyList(), Collections.emptySet());
             try {
@@ -2210,21 +2552,26 @@ public final class MainActivity extends Activity {
                 }
             }
             RouteGeometry.Plan plan = RouteGeometry.plan(line, operator, number);
-            main.post(() -> {
-                if (isDestroyed() || request != routeLineRequest) return;
-                routeLineLoading = false;
-                routeGeometry = plan;
-                routePaths = encodeRoutePaths(plan.paths());
-                approximateRoute = plan.approximate();
-                publishRouteLine();
-
-                render();
-            });
+            if (plan.paths().isEmpty() && network != null) {
+                plan = network.diagram(Collections.singletonList(selected), number);
+            }
+            RouteGeometry.Plan response = plan;
+            main.post(() -> applyLine(request, response));
         });
     }
 
+    private void applyLine(int request, RouteGeometry.Plan plan) {
+        if (isDestroyed() || request != routeLineRequest) return;
+        routeLineLoading = false;
+        routeGeometry = plan;
+        routePaths = encodeRoutePaths(plan.paths());
+        approximateRoute = plan.approximate();
+        publishRouteLine();
+        render();
+    }
+
     private void loadVehicleRoute(long id, String number) {
-        if (isDestroyed() || !mapReady || id <= 0 || number == null) return;
+        if (isDestroyed() || !online || !mapReady || id <= 0 || number == null) return;
         Map<String, List<LiveVehicles.Position>> vehicles = vehiclePositions.get(Source.VOLGA);
         String variant = "v:" + id;
         if (vehicles == null || vehicles.getOrDefault(number, Collections.emptyList()).stream()
@@ -2344,7 +2691,6 @@ public final class MainActivity extends Activity {
     private void locateOnMap() {
         if (networkLocationTask != null) cancelNetworkLocation();
         locationRequested = true;
-        cameraRevision++;
         fitFavoritesOnLoad = false;
         locate(false);
     }
@@ -2413,7 +2759,6 @@ public final class MainActivity extends Activity {
         if (!active || showBoard || !mapReady || isDestroyed() || networkLocationTask != null) return;
         int request = ++networkLocationSession;
         locationRequested = true;
-        cameraRevision++;
         fitFavoritesOnLoad = false;
         networkLocationButton.setEnabled(false);
         networkLocationButton.setText("Ищем по Wi-Fi и вышкам…");
@@ -2675,6 +3020,15 @@ public final class MainActivity extends Activity {
         final Stop selected = stop;
         final String number = route;
         final String cachedYandex = yandexIds.get(selected.id());
+        if (!online) {
+            pending = 0;
+            results.clear();
+            loadSavedTimes(selected, number, request);
+            main.postDelayed(refreshLater, 60_000);
+            render();
+            return;
+        }
+        loadSavedTimes(selected, number, request);
         pending = prefetched == null ? 3 : 2;
         if (prefetched != null) results.put(Source.VOLGA, Arrivals.volga(prefetched, number, Instant.now()));
         render();
@@ -2696,7 +3050,10 @@ public final class MainActivity extends Activity {
             String match = cachedYandex;
             try {
                 if (match == null) match = Arrivals.findYandexStop(selected);
-                result = Arrivals.yandex(match, number, Instant.now());
+                YandexStop page = Arrivals.yandexStop(match);
+                Instant now = Instant.now();
+                result = page.forecast(number, now);
+                schedules.rememberYandex(selected.id(), number, page, now);
             } catch (IOException | JSONException failure) {
                 result = Arrivals.unavailable("Не удалось загрузить карточку остановки");
             }
@@ -2717,6 +3074,9 @@ public final class MainActivity extends Activity {
     private void deliver(int request, Source source, Result result, String matchedStop) {
         main.post(() -> {
             if (isDestroyed() || request != queryRequest || !hasArrivalScreen()) return;
+            if (source == Source.YANDEX && network != null && result != null) {
+                readPlanned(stop, route, request);
+            }
             if (matchedStop != null && !matchedStop.isEmpty()) yandexIds.put(stop.id(), matchedStop);
             results.put(source, result);
             if (--pending == 0) {
@@ -2731,13 +3091,22 @@ public final class MainActivity extends Activity {
         renderRouteComparison(Instant.now());
         if (!hasArrivalScreen()) return;
         Instant now = Instant.now();
+        scheduledBoard = !online || (pending == 0 && planned != null
+                && results.values().stream().noneMatch(result -> nextArrival(result, now) != null));
         if (!showBoard) {
             Map<Source, Time> nearest = new EnumMap<>(Source.class);
             for (Map.Entry<Source, Result> source : results.entrySet()) {
                 Time time = nextArrival(source.getValue(), now);
                 if (time != null) nearest.put(source.getKey(), time);
             }
-            mapEta.setText(etaText(nearest, now));
+            if (scheduledBoard) {
+                nearest.clear();
+                for (Source source : Source.values()) {
+                    Time departure = nextArrival(LayerSchedule.effective(savedPlans, source, now), now);
+                    if (departure != null) nearest.put(source, departure);
+                }
+            }
+            mapEta.setText(scheduledBoard ? plannedEta(nearest, now) : etaText(nearest, now));
             Time operator = nearest.get(Source.VOLGA);
             Time yandex = nearest.get(Source.YANDEX);
             Time direction = operator != null && !operator.direction().isEmpty() ? operator : yandex;
@@ -2745,15 +3114,23 @@ public final class MainActivity extends Activity {
                     ? stop.address() : "В сторону «" + direction.direction() + "»");
             String status = routeLineLoading ? "Загружаем линию маршрута…"
                     : routePaths.length() == 0 ? "Линия маршрута недоступна"
-                    : approximateRoute ? "Пунктир — примерный путь по дорогам" : "";
+                    : approximateRoute ? "Пунктир — схема маршрута" : "";
+            if (scheduledBoard && planned != null && nearest.isEmpty()) status = planned.status();
+            else if (scheduledBoard) {
+                boolean usesShared = nearest.keySet().stream().anyMatch(provider -> provider != Source.VOLGA
+                        && nextArrival(savedPlans.get(provider), now) == null);
+                status = usesShared ? "По плану · пробелы заполнены по Волге" : "По расписанию";
+            }
             routePanelStatus.setText(status);
             routePanelStatus.setVisibility(status.isEmpty() ? View.GONE : View.VISIBLE);
             return;
         }
-        updateInfo.setText(pending > 0 ? "Обновляем…"
+        updateInfo.setText(scheduledBoard ? (online ? "Плановое время" : "Офлайн · по плану") : pending > 0 ? "Обновляем…"
                 : lastRefresh == 0 ? "Загружаем табло"
                 : "Обновлено в " + CLOCK.format(Instant.ofEpochMilli(lastRefresh)));
         refreshButton.setEnabled(pending == 0);
+        walkButton.setEnabled(!scheduledBoard && !walkLocationPending);
+        alertButton.setEnabled(!scheduledBoard || ArrivalAlert.isTracking(stop, route));
         alertButton.setText(ArrivalAlert.isTracking(stop, route) ? "Напоминание включено" : "Напомнить");
         renderWalkComparison(now);
         for (Source source : Source.values()) {
@@ -2764,6 +3141,17 @@ public final class MainActivity extends Activity {
     private void renderSource(Source source, Instant now) {
         SourceCard card = cards.get(source);
         Result result = results.get(source);
+        String heading = source.label;
+        if (scheduledBoard) {
+            result = LayerSchedule.effective(savedPlans, source, now);
+            if (result == null) result = planned;
+            if (source != Source.VOLGA && result == planned) {
+                heading += nextArrival(planned, now) != null ? " · план Волги" : " · офлайн";
+            }
+            else if (source == Source.BUSTIME) heading += " · с конечной";
+            else heading += " · по плану";
+        }
+        sourceHeadings.get(source).setText(heading);
         List<Time> upcoming = new ArrayList<>();
         if (result != null) {
             for (Time arrival : result.times()) {
@@ -2806,7 +3194,9 @@ public final class MainActivity extends Activity {
         int color = arrival.kind() == Arrivals.Kind.PREDICTION ? LIVE_TIME : WHITE;
         row.waiting().setTextColor(color);
         row.clock().setTextColor(color);
-        row.detail().setText(arrival.kind().label
+        boolean tomorrow = !arrival.at().atZone(Timetable.TVER).toLocalDate()
+                .equals(now.atZone(Timetable.TVER).toLocalDate());
+        row.detail().setText((tomorrow ? "Завтра · " : "") + arrival.kind().label
                 + (arrival.direction().isEmpty() ? "" : " · " + arrival.direction()));
     }
 

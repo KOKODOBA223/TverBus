@@ -232,3 +232,15 @@ html, body, #map { margin: 0; width: 100%; height: 100%; background: #e6f0e9; }
     box-shadow: 0 1px 5px #132b2380;
     pointer-events: none;
 }
+
+.leaflet-tooltip.offline-stop-name {
+    max-width: 134px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    padding: 3px 6px;
+    font-size: 11px;
+    pointer-events: none;
+    box-shadow: none;
+}
+.dark-map .offline-stop-name { color: #ecf5f0; background: #223832; border-color: #3a554b; }

@@ -11,7 +11,8 @@ const map = L.map('map', {
     maxBounds: tverBounds
 }).setView([56.86, 35.91], 14);
 L.control.zoom({position: 'bottomright', zoomInTitle: 'Приблизить карту', zoomOutTitle: 'Отдалить карту'}).addTo(map);
-L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+const cityTiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    minZoom: 8,
     maxZoom: 19,
     keepBuffer: 1,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
@@ -237,9 +238,78 @@ function filterStops(points) {
         if (show && !stops.hasLayer(marker)) stops.addLayer(marker);
         if (!show && stops.hasLayer(marker)) stops.removeLayer(marker);
     }
+    if (!transitOnline) showStopNames();
 }
 
-window.setStops = function (rows) {
+// The offline schematic uses ordered public platforms only. No map tiles are prefetched.
+const transitDiagram = L.layerGroup();
+const stopLabels = L.layerGroup();
+let offlinePaths = [];
+let transitOnline = true;
+const catalogBounds = L.latLngBounds([]).extend(tverBounds);
+
+window.setTransitOnline = function (connected) {
+    transitOnline = connected;
+    if (connected) {
+        transitDiagram.remove();
+        stopLabels.remove();
+        if (!map.hasLayer(cityTiles)) cityTiles.addTo(map);
+    } else {
+        cityTiles.remove();
+        transitDiagram.addTo(map);
+        stopLabels.addTo(map);
+        drawOfflineNetwork();
+    }
+};
+
+function drawOfflineNetwork() {
+    transitDiagram.clearLayers();
+    if (transitOnline || !offlinePaths.length) return;
+    const sections = [];
+    const seen = new Set();
+    for (const route of offlinePaths) {
+        for (let i = 1; i < route.length; i++) {
+            const from = route[i - 1], to = route[i];
+            const key = Math.min(from, to) + '/' + Math.max(from, to);
+            if (from === to || seen.has(key) || !stopMarkers.has(from) || !stopMarkers.has(to)) continue;
+            seen.add(key);
+            sections.push([stopMarkers.get(from).getLatLng(), stopMarkers.get(to).getLatLng()]);
+        }
+    }
+    L.polyline(sections, {pane: 'overlayPane', interactive: false, color: darkMap ? '#7ca39a' : '#71968e',
+        opacity: 0.6, weight: 2, smoothFactor: 0}).addTo(transitDiagram);
+    showStopNames();
+}
+
+function showStopNames() {
+    stopLabels.clearLayers();
+    if (transitOnline || map.getZoom() < 14) return;
+    const grid = new Set();
+    const area = map.getBounds();
+    for (const marker of stopMarkers.values()) {
+        const point = marker.getLatLng();
+        if (!stops.hasLayer(marker) || !area.contains(point)) continue;
+        const pixel = map.latLngToContainerPoint(point);
+        const key = Math.floor(pixel.x / 145) + '/' + Math.floor(pixel.y / 56);
+        if (grid.has(key)) continue;
+        grid.add(key);
+        const label = document.createElement('span');
+        label.textContent = marker.options.title;
+        L.tooltip({permanent: true, interactive: false, direction: 'top', offset: [0, -9], opacity: 0.94,
+            className: 'offline-stop-name'}).setLatLng(point).setContent(label).addTo(stopLabels);
+    }
+}
+map.on('moveend', showStopNames);
+
+window.focusPlatform = function (id) {
+    const marker = stopMarkers.get(id);
+    if (!marker) return;
+    map.setView(marker.getLatLng(), Math.max(map.getZoom(), 16));
+    highlightStop(marker);
+};
+
+window.setStops = function (rows, paths = []) {
+    offlinePaths = paths;
     stops.clearLayers();
     stopMarkers.clear();
     active = undefined;
@@ -252,19 +322,19 @@ window.setStops = function (rows) {
             highlightStop(marker);
             TverBus.selectStop(id);
         });
+        catalogBounds.extend([lat, lng]);
         stopMarkers.set(id, marker);
         stops.addLayer(marker);
     });
+    map.setMinZoom(8);
+    // Expanding the permissible area for an explicit regional search must never reframe the city.
+    map.setMaxBounds(catalogBounds.pad(0.03));
+    drawOfflineNetwork();
     drawBusPreview();
 };
 
 window.resizeMap = function () {
     map.invalidateSize({pan: true, animate: false});
-};
-
-window.showRouteStop = function (lat, lng) {
-    const point = L.latLng(lat, lng);
-    if (!map.getBounds().contains(point)) map.setView(point, 14);
 };
 
 window.setRouteLine = function (segments, approximate, stopId, number, visible, tracks = [], stopPoints = null) {
@@ -658,7 +728,7 @@ window.showNetworkLocation = function (request, lat, lng, accuracy) {
         weight: 2, dashArray: '5 5', fillOpacity: 0.18}).addTo(networkLocationLayer);
     area.bindTooltip('Примерное местоположение · beaconDB');
     if (center) {
-        map.setMaxBounds(tverBounds.contains(point) ? tverBounds : null);
+        map.setMaxBounds(catalogBounds.contains(point) ? catalogBounds : null);
         map.fitBounds(area.getBounds(), {maxZoom: 16, padding: [24, 24]});
     }
     TverBus.networkLocationShown(request, true, Math.round(accuracy));
@@ -673,7 +743,7 @@ window.stopLeafletLocation = function () {
 function centerOnFix(fix) {
     const {latlng, bounds} = fix;
     locationRequest.center = false;
-    map.setMaxBounds(tverBounds.contains(latlng) ? tverBounds : null);
+    map.setMaxBounds(catalogBounds.contains(latlng) ? catalogBounds : null);
     const zoom = Math.max(map.getMinZoom(), Math.min(17, map.getBoundsZoom(bounds)));
     map.setView(latlng, zoom);
 }
@@ -741,6 +811,6 @@ window.readMapCamera = function () {
 window.restoreMapCamera = function (state) {
     if (!state || !Number.isFinite(state.lat) || !Number.isFinite(state.lng) || !Number.isFinite(state.zoom)) return;
     const center = L.latLng(state.lat, state.lng);
-    map.setMaxBounds(tverBounds.contains(center) ? tverBounds : null);
+    map.setMaxBounds(catalogBounds.contains(center) ? catalogBounds : null);
     map.setView(center, state.zoom);
 };
