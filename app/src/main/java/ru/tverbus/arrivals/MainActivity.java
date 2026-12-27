@@ -503,11 +503,11 @@ public final class MainActivity extends Activity {
             return;
         }
         Sheet sheet = sheet("Расписание офлайн", "Тверь · остановок с рейсами — " + catalog.downloadStops(false).size());
-        TextView progress = text("Проверяем сохранённые даты…", 15, colors.ink(), true);
+        TextView progress = text("Проверяем расписание…", 15, colors.ink(), true);
         add(sheet.body(), progress, 2);
         add(sheet.body(), text("По умолчанию загружаются только остановки Твери. "
                 + "Чтобы сохранить расписание до Бурашево и других конечных за городом, включите пригород. "
-                + "Открытые и избранные остановки сохраняются отдельно на сегодня и завтра. "
+                + "Расписание хранится без ограничения срока. Для каждого дня недели используется свой график. В праздники возможны изменения. "
                 + "Яндекс и Bustime используют свои сохранённые рейсы, а при их отсутствии — план Волги. Загрузка идёт в фоне, её можно продолжить после обрыва.",
                 14, colors.muted(), false), 8);
         CheckBox region = new CheckBox(this);
@@ -519,11 +519,9 @@ public final class MainActivity extends Activity {
         wifi.setTextColor(colors.ink());
         wifi.setChecked(true);
         add(sheet.body(), wifi, 6);
-        Button city = button("Сегодня и завтра", HERO, WHITE);
-        Button week = button("На 7 дней");
+        Button city = button("Скачать расписание", HERO, WHITE);
         Button pause = button("Приостановить загрузку");
         addSheetAction(sheet, city);
-        addSheetAction(sheet, week);
         addSheetAction(sheet, pause);
         int[] revision = {0};
         Runnable counts = new Runnable() {
@@ -536,24 +534,17 @@ public final class MainActivity extends Activity {
                 Set<Long> scope = catalog.downloadStops(region.isChecked());
                 int generation = ++revision[0];
                 city.setVisibility(running ? View.GONE : View.VISIBLE);
-                week.setVisibility(running ? View.GONE : View.VISIBLE);
                 wifi.setVisibility(running ? View.GONE : View.VISIBLE);
                 pause.setVisibility(running ? View.VISIBLE : View.GONE);
                 workers.execute(() -> {
-                    LocalDate day = ScheduleStore.today();
                     StringBuilder report = new StringBuilder();
+                    boolean[] complete = {false};
                     try {
-                        int days = running ? job.getExtras().getInt("days", 2) : 7;
-                        for (int i = 0; i < days; i++) {
-                            Set<Long> saved = schedules.savedStops(day.plusDays(i));
-                            saved.retainAll(scope);
-                            if (i > 1 && saved.isEmpty() && !running) continue;
-                            String label = i == 0 ? "Сегодня" : i == 1 ? "Завтра"
-                                    : DateTimeFormatter.ofPattern("dd.MM").format(day.plusDays(i));
-                            if (report.length() > 0) report.append('\n');
-                            report.append(label).append(" · ").append(saved.size()).append(" из ")
-                                    .append(scope.size()).append(" остановок");
-                        }
+                        Set<Long> saved = schedules.savedStops(running ? job.getExtras().getLong("since", 1) : 0);
+                        saved.retainAll(scope);
+                        complete[0] = saved.containsAll(scope);
+                        report.append(running ? "Загружено" : "Сохранено").append(" · ").append(saved.size())
+                                .append(" из ").append(scope.size()).append(" остановок");
                     } catch (android.database.sqlite.SQLiteException unavailable) {
                         report.setLength(0);
                         report.append("Не удалось прочитать расписание");
@@ -561,6 +552,7 @@ public final class MainActivity extends Activity {
                     main.post(() -> {
                         if (isDestroyed() || !sheet.dialog().isShowing() || generation != revision[0]) return;
                         progress.setText(report.toString());
+                        city.setText(complete[0] ? "Обновить расписание" : "Скачать расписание");
                         main.postDelayed(this, 3_000);
                     });
                 });
@@ -571,14 +563,13 @@ public final class MainActivity extends Activity {
             counts.run();
         });
         View.OnClickListener start = view -> {
-            if (!ScheduleDownload.start(this, view == week ? 7 : 2, wifi.isChecked(), region.isChecked())) {
+            if (!ScheduleDownload.start(this, wifi.isChecked(), region.isChecked())) {
                 Toast.makeText(this, "Не удалось запланировать загрузку", Toast.LENGTH_LONG).show();
             }
             main.removeCallbacks(counts);
             main.post(counts);
         };
         city.setOnClickListener(start);
-        week.setOnClickListener(start);
         pause.setOnClickListener(view -> {
             ScheduleDownload.cancel(this);
             main.removeCallbacks(counts);
@@ -1640,6 +1631,17 @@ public final class MainActivity extends Activity {
     }
 
     public final class MapActions {
+        @JavascriptInterface public String readPlace(String key) {
+            if (!"home".equals(key) && !"work".equals(key)) return "";
+            return preferences.getString("place_" + key, "");
+        }
+
+        @JavascriptInterface public void savePlace(String key, double lat, double lng) {
+            if (!"home".equals(key) && !"work".equals(key)) return;
+            if (!Double.isFinite(lat) || !Double.isFinite(lng) || Math.abs(lat) > 85 || Math.abs(lng) > 180) return;
+            preferences.edit().putString("place_" + key, "[" + lat + "," + lng + "]").apply();
+        }
+
         @JavascriptInterface public void walkingLocation(int session, double lat, double lng, double accuracy) {
             main.post(() -> {
                 if (!active || !showBoard || !walkLocationPending || locationSession != session) return;

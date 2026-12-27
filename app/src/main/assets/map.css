@@ -244,3 +244,66 @@ html, body, #map { margin: 0; width: 100%; height: 100%; background: #e6f0e9; }
     box-shadow: none;
 }
 .dark-map .offline-stop-name { color: #ecf5f0; background: #223832; border-color: #3a554b; }
+
+.places {
+    --paper: #fff;
+    --ink: #125a48;
+    --line: #dce7df;
+    font: 14px sans-serif;
+}
+.dark-map .places { --paper: #20372e; --ink: #a1edcb; --line: #39574b; }
+.places > div {
+    background: var(--paper);
+    color: var(--ink);
+    box-shadow: 0 2px 8px #17352e33;
+    border-radius: 14px;
+    overflow: hidden;
+}
+.places button {
+    background: transparent;
+    color: inherit;
+    border: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-width: 42px;
+    height: 42px;
+    font: 600 14px sans-serif;
+}
+.places button:active { background: var(--line); }
+.place-bar button + button { border-top: 1px solid var(--line); }
+.place-bar button:not(.saved):nth-child(-n+2) { opacity: .58; }
+.place-menu { position: absolute; right: 48px; bottom: 0; }
+.place-menu button { padding: 0 14px; justify-content: flex-start; }
+.place-editor { padding: 7px; text-align: center; }
+.place-editor strong { display: block; padding: 5px; }
+.place-editor button { width: 100%; border-radius: 10px; }
+.place-editor button:first-of-type { background: #126449; color: white; }
+.place-symbol, .place-pin {
+    display: grid;
+    place-items: center;
+    background: #126449;
+    color: white;
+    border-radius: 50%;
+    box-shadow: 0 0 0 2px white, 0 3px 8px #102e2455;
+}
+.place-pin {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 38px;
+    height: 38px;
+    transform: translate(-50%, -100%) translateY(-9px);
+    pointer-events: none;
+    z-index: 650;
+}
+.place-pin::after {
+    content: "";
+    position: absolute;
+    bottom: -9px;
+    border: 6px solid transparent;
+    border-top: 10px solid #126449;
+    border-bottom: 0;
+}
+.place-pin[hidden] { display: none; }

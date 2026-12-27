@@ -21,8 +21,7 @@ import java.util.concurrent.Future;
 /** One resumable, user-initiated download. Each platform/date is committed independently. */
 public final class ScheduleDownload extends JobService {
     private static final int CITY_JOB = 412;
-    private static final String FROM = "start";
-    private static final String DAYS = "days";
+    private static final String SINCE = "since";
     private static final String REGIONAL = "includeRegional";
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private Future<?> download;
@@ -35,10 +34,9 @@ public final class ScheduleDownload extends JobService {
         return job.getExtras().getBoolean(REGIONAL, false);
     }
 
-    static boolean start(Context context, int days, boolean wifiOnly, boolean regional) {
+    static boolean start(Context context, boolean wifiOnly, boolean regional) {
         PersistableBundle extras = new PersistableBundle();
-        extras.putLong(FROM, ScheduleStore.today().toEpochDay());
-        extras.putInt(DAYS, days);
+        extras.putLong(SINCE, java.time.Instant.now().getEpochSecond());
         extras.putBoolean(REGIONAL, regional);
         JobInfo job = new JobInfo.Builder(CITY_JOB, new ComponentName(context, ScheduleDownload.class))
                 .setRequiredNetworkType(wifiOnly ? JobInfo.NETWORK_TYPE_UNMETERED : JobInfo.NETWORK_TYPE_ANY)
@@ -54,22 +52,20 @@ public final class ScheduleDownload extends JobService {
 
     @Override public boolean onStartJob(JobParameters params) {
         boolean regional = params.getExtras().getBoolean(REGIONAL, false);
-        LocalDate first = LocalDate.ofEpochDay(params.getExtras().getLong(FROM));
-        LocalDate end = first.plusDays(params.getExtras().getInt(DAYS));
+        long since = params.getExtras().getLong(SINCE, 1);
         download = worker.submit(() -> {
             boolean retry = false;
             try {
                 ScheduleStore store = ScheduleStore.open(this);
                 TransitNetwork city = TransitNetwork.read(getAssets().open("tver-network.json"));
                 Set<Long> platforms = city.downloadStops(regional);
-                for (LocalDate day = first; day.isBefore(end); day = day.plusDays(1)) {
-                    if (day.isBefore(ScheduleStore.today())) continue;
-                    Set<Long> saved = store.savedStops(day);
-                    for (long id : platforms) {
+                Set<Long> saved = store.savedStops(since);
+                for (long id : platforms) {
+                    if (saved.contains(id)) continue;
+                    LocalDate first = ScheduleStore.today();
+                    for (int offset = 0; offset < 7; offset++) {
                         if (Thread.currentThread().isInterrupted()) return;
-                        if (saved.contains(id)) continue;
-                        store.save(id, day);
-                        Thread.sleep(500);
+                        if (store.save(id, first.plusDays(offset), since)) Thread.sleep(500);
                     }
                 }
             } catch (InterruptedException stopped) {

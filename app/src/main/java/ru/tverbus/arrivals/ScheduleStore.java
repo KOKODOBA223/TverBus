@@ -54,7 +54,9 @@ final class ScheduleStore extends SQLiteOpenHelper {
     @Override public void onOpen(SQLiteDatabase db) {
         if (!db.isReadOnly()) {
             db.delete("plans", "expires<=?", new String[]{Long.toString(Instant.now().getEpochSecond())});
-            db.delete("schedule", "day < ?", new String[]{Long.toString(today().toEpochDay() - 1)});
+            db.execSQL("DELETE FROM schedule WHERE day < ? AND EXISTS (SELECT 1 FROM schedule newer "
+                    + "WHERE newer.platform=schedule.platform AND newer.day%7=schedule.day%7 "
+                    + "AND newer.day>schedule.day)", new Object[]{today().toEpochDay() - 1});
         }
     }
 
@@ -62,10 +64,11 @@ final class ScheduleStore extends SQLiteOpenHelper {
         return LocalDate.now(Timetable.TVER);
     }
 
-    Set<Long> savedStops(LocalDate date) {
+    Set<Long> savedStops(long since) {
         Set<Long> ids = new HashSet<>();
-        try (Cursor rows = getReadableDatabase().rawQuery("SELECT platform FROM schedule WHERE day=?",
-                new String[]{Long.toString(date.toEpochDay())})) {
+        try (Cursor rows = getReadableDatabase().rawQuery(
+                "SELECT platform FROM schedule WHERE saved>=? GROUP BY platform HAVING COUNT(DISTINCT day%7)=7",
+                new String[]{Long.toString(since)})) {
             while (rows.moveToNext()) ids.add(rows.getLong(0));
         }
         return ids;
@@ -74,15 +77,20 @@ final class ScheduleStore extends SQLiteOpenHelper {
     Timetable read(TransitNetwork network, long id, Instant now) {
         LocalDate day = now.atZone(Timetable.TVER).toLocalDate();
         Timetable table = new Timetable(now);
-        try (Cursor rows = getReadableDatabase().rawQuery(
-                "SELECT day,body FROM schedule WHERE platform=? AND day BETWEEN ? AND ? ORDER BY day",
-                new String[]{Long.toString(id), Long.toString(day.toEpochDay() - 1), Long.toString(day.toEpochDay() + 1)})) {
-            while (rows.moveToNext()) {
-                try {
-                    table.include(LocalDate.ofEpochDay(rows.getLong(0)),
-                            Timetable.parse(new JSONArray(rows.getString(1))), network);
-                } catch (JSONException badDay) {
-                    // A corrupt day cannot invalidate other service dates.
+        SQLiteDatabase db;
+        try {
+            db = getReadableDatabase();
+            for (int offset = -1; offset <= 1; offset++) {
+                LocalDate target = day.plusDays(offset);
+                String date = Long.toString(target.toEpochDay());
+                try (Cursor row = db.rawQuery("SELECT body FROM schedule WHERE platform=? AND day%7=?%7 "
+                        + "ORDER BY day=? DESC, saved DESC, day DESC LIMIT 1",
+                        new String[]{Long.toString(id), date, date})) {
+                    if (row.moveToFirst()) {
+                        table.include(target, Timetable.parse(new JSONArray(row.getString(0))), network);
+                    }
+                } catch (JSONException invalid) {
+                    // Other weekdays can still be used.
                 }
             }
         } catch (SQLiteException unavailable) {
@@ -140,13 +148,17 @@ final class ScheduleStore extends SQLiteOpenHelper {
     }
 
     boolean save(long id, LocalDate day) throws IOException, JSONException {
+        return save(id, day, 0);
+    }
+
+    boolean save(long id, LocalDate day, long since) throws IOException, JSONException {
         long started = Instant.now().getEpochSecond();
         String[] key = {Long.toString(id), Long.toString(day.toEpochDay())};
         SQLiteDatabase db = getWritableDatabase();
-        try (Cursor row = db.rawQuery("SELECT saved FROM schedule WHERE platform=? AND day=?", key)) {
+        try (Cursor row = db.rawQuery("SELECT saved FROM schedule WHERE platform=? AND day%7=?%7 ORDER BY saved DESC LIMIT 1", key)) {
             if (row.moveToFirst()) {
                 long age = started - row.getLong(0);
-                if (age >= 0 && age < REFRESH_SECONDS) return false;
+                if (since > 0 ? row.getLong(0) >= since : age >= 0 && age < REFRESH_SECONDS) return false;
             }
         }
         String body = Arrivals.plannedSchedule(id, day);
@@ -160,7 +172,8 @@ final class ScheduleStore extends SQLiteOpenHelper {
                     if (row.moveToFirst() && new JSONArray(row.getString(0)).length() > 0) return false;
                 }
             }
-            db.delete("schedule", "day < ?", new String[]{Long.toString(today().toEpochDay() - 1)});
+            db.delete("schedule", "platform=? AND day%7=?%7 AND day<? AND saved<=?",
+                    new String[]{key[0], key[1], Long.toString(today().toEpochDay() - 1), Long.toString(started)});
             db.execSQL("INSERT OR REPLACE INTO schedule (platform,day,saved,body) "
                     + "SELECT ?,?,?,? WHERE NOT EXISTS "
                     + "(SELECT 1 FROM schedule WHERE platform=? AND day=? AND saved>?)",

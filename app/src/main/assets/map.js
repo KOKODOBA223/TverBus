@@ -814,3 +814,99 @@ window.restoreMapCamera = function (state) {
     map.setMaxBounds(catalogBounds.contains(center) ? catalogBounds : null);
     map.setView(center, state.zoom);
 };
+
+// Personal places stay separate from the transit layers.
+(() => {
+    const names = {home: 'Дом', work: 'Работа'};
+    const paths = {
+        home: 'M3 11 12 3l9 8M5 10v11h5v-7h4v7h5V10',
+        work: 'M9 7V4h6v3M3 7h18v13H3zM3 12q9 4 18 0M12 13v2',
+        edit: 'M4 16 16 4q2-2 4 0t0 4L8 20l-5 1zM14 6l4 4'
+    };
+    const icon = key => '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + paths[key] + '"/></svg>';
+    const markers = new Map();
+    const shortcuts = new Map();
+    const panel = L.DomUtil.create('div', 'places');
+    L.DomEvent.disableClickPropagation(panel);
+    L.DomEvent.disableScrollPropagation(panel);
+    const control = new L.Control({position: 'topright'});
+    control.onAdd = () => panel;
+    control.addTo(map);
+    const bar = L.DomUtil.create('div', 'place-bar', panel);
+    const menu = L.DomUtil.create('div', 'place-menu', panel);
+    const editor = L.DomUtil.create('div', 'place-editor', panel);
+    const pin = L.DomUtil.create('div', 'place-pin', map.getContainer());
+    let editing = null;
+
+    function button(parent, label, html, action) {
+        const el = L.DomUtil.create('button', '', parent);
+        el.type = 'button';
+        el.title = label;
+        el.setAttribute('aria-label', label);
+        el.innerHTML = html;
+        el.onclick = action;
+        return el;
+    }
+
+    function render(key, point) {
+        const marker = L.marker(point, {
+            title: names[key], alt: names[key], zIndexOffset: 1200,
+            icon: L.divIcon({className: 'place-symbol', html: icon(key), iconSize: [36,36], iconAnchor: [18,18]})
+        });
+        marker.on('click', () => edit(key));
+        markers.set(key, marker.addTo(map));
+        shortcuts.get(key).classList.add('saved');
+    }
+
+    function close() {
+        if (editing && markers.has(editing)) markers.get(editing).addTo(map);
+        editing = null;
+        menu.hidden = editor.hidden = pin.hidden = true;
+        bar.hidden = false;
+    }
+
+    function edit(key) {
+        close();
+        map.closePopup();
+        editing = key;
+        const old = markers.get(key);
+        if (old) {
+            old.remove();
+            map.setView(old.getLatLng(), Math.max(16, map.getZoom()));
+        }
+        pin.innerHTML = icon(key);
+        editor.firstChild.textContent = names[key] + ' · двигай карту';
+        bar.hidden = true;
+        editor.hidden = pin.hidden = false;
+    }
+
+    for (const key of Object.keys(names)) {
+        shortcuts.set(key, button(bar, names[key], icon(key), () => {
+            const marker = markers.get(key);
+            if (!marker) return edit(key);
+            close();
+            map.setView(marker.getLatLng(), Math.max(16, map.getZoom()));
+        }));
+        button(menu, 'Изменить метку «' + names[key] + '»', icon('edit') + names[key], () => edit(key));
+        const saved = TverBus.readPlace(key);
+        if (saved) {
+            try {
+                const [lat, lng] = JSON.parse(saved);
+                if (Number.isFinite(lat) && Number.isFinite(lng)) render(key, [lat, lng]);
+            } catch (invalid) {
+                // A damaged preference only affects this shortcut.
+            }
+        }
+    }
+    button(bar, 'Изменить метки', icon('edit'), () => { menu.hidden = !menu.hidden; });
+    L.DomUtil.create('strong', '', editor);
+    button(editor, 'Сохранить метку', 'Сохранить', () => {
+        const point = map.getCenter();
+        TverBus.savePlace(editing, point.lat, point.lng);
+        render(editing, point);
+        close();
+    });
+    button(editor, 'Отменить перенос', 'Отмена', close);
+    map.on('click', () => { menu.hidden = true; });
+    close();
+})();
