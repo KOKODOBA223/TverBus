@@ -108,7 +108,6 @@ public final class MainActivity extends Activity {
     private static final int MAX_VISIBLE_ARRIVALS = 6;
     private static final int LOCATION_PERMISSION_REQUEST = 41;
     private static final int NOTIFICATION_PERMISSION_REQUEST = 42;
-    private static final int NETWORK_LOCATION_PERMISSION_REQUEST = 43;
     private static final long VEHICLE_REFRESH_MS = 30_000;
     private static final long VOLGA_REFRESH_MS = 15_000;
     private static final String ASSET_HOST = "appassets.androidplatform.net";
@@ -188,9 +187,6 @@ public final class MainActivity extends Activity {
     private TextView vehicleStatus;
     private Button mapRetry;
     private Button locationButton;
-    private Button networkLocationButton;
-    private Future<?> networkLocationTask;
-    private int networkLocationSession;
     private TextView stopTitle;
     private TextView routeBadge;
     private TextView stopAddress;
@@ -330,7 +326,6 @@ public final class MainActivity extends Activity {
     @Override protected void onStop() {
         active = false;
         connectivity.unregisterNetworkCallback(connectionChanges);
-        cancelNetworkLocation();
         suspendVehicleLayers();
         stopLocating();
         main.removeCallbacks(refreshLater);
@@ -656,9 +651,6 @@ public final class MainActivity extends Activity {
             else downloadRelease(microRelease);
         });
         add(vehicleControls, microReleaseButton, 4);
-        networkLocationButton = button("Найти по Wi-Fi и вышкам");
-        networkLocationButton.setOnClickListener(view -> confirmNetworkLocation());
-        add(vehicleControls, networkLocationButton, 4);
         Button offlineData = button("Расписание офлайн");
         offlineData.setOnClickListener(view -> showOfflineData());
         add(vehicleControls, offlineData, 4);
@@ -1670,17 +1662,9 @@ public final class MainActivity extends Activity {
                     case 0 -> "Геолокация недоступна на карте";
                     case 1 -> "Карта не получила доступ к геолокации";
                     default -> walking ? "Не удалось определить исходную точку для расчёта пешком"
-                            : "Свежей позиции пока нет. В настройках можно найти по Wi-Fi и вышкам";
+                            : "Свежей позиции пока нет.";
                 };
                 Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
-            });
-        }
-
-        @JavascriptInterface public void networkLocationShown(int request, boolean rendered, int accuracy) {
-            main.post(() -> {
-                if (!active || showBoard || isDestroyed() || request != networkLocationSession) return;
-                Toast.makeText(MainActivity.this, rendered ? "Позиция по Wi-Fi и вышкам · около " + accuracy + " м"
-                        : "На карте уже есть свежая позиция", Toast.LENGTH_LONG).show();
             });
         }
 
@@ -2290,7 +2274,6 @@ public final class MainActivity extends Activity {
     }
 
     private void openBoard(Stop selected, String number, List<Route> prefetched) {
-        cancelNetworkLocation();
         stopLocating();
         suspendVehicleLayers();
         closeRoutePanel();
@@ -2691,7 +2674,6 @@ public final class MainActivity extends Activity {
     }
 
     private void locateOnMap() {
-        if (networkLocationTask != null) cancelNetworkLocation();
         locationRequested = true;
         fitFavoritesOnLoad = false;
         locate(false);
@@ -2719,12 +2701,6 @@ public final class MainActivity extends Activity {
             }
             return;
         }
-        if (requestCode == NETWORK_LOCATION_PERMISSION_REQUEST) {
-            if (hasPreciseLocationPermission()) searchNetworkLocation();
-            else Toast.makeText(this, "Для поиска по сетям нужен доступ к точному местоположению.",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
         if (requestCode != LOCATION_PERMISSION_REQUEST || showBoard != locateForWalk) return;
         if (hasLocationPermission()) {
             requestLeafletLocation(locateForWalk, !locateForWalk);
@@ -2735,77 +2711,6 @@ public final class MainActivity extends Activity {
         } else {
             Toast.makeText(this, "Для этой кнопки нужен доступ к местоположению.", Toast.LENGTH_LONG).show();
         }
-    }
-
-    private boolean hasPreciseLocationPermission() {
-        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
-    }
-
-    private void confirmNetworkLocation() {
-        if (!mapReady) {
-            Toast.makeText(this, "Карта ещё загружается.", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        new android.app.AlertDialog.Builder(this).setTitle("Найти по Wi-Fi и вышкам")
-                .setMessage("Для этой проверки TverBus отправит beaconDB идентификаторы ближайших точек Wi-Fi и вышек, "
-                        + "уровень сигнала и время наблюдения. Сервис вернёт примерную позицию, если узнает сети.")
-                .setNegativeButton("Отмена", null)
-                .setPositiveButton("Найти", (dialog, which) -> {
-                    if (hasPreciseLocationPermission()) searchNetworkLocation();
-                    else requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
-                            Manifest.permission.ACCESS_COARSE_LOCATION}, NETWORK_LOCATION_PERMISSION_REQUEST);
-                }).show();
-    }
-
-    private void searchNetworkLocation() {
-        if (!active || showBoard || !mapReady || isDestroyed() || networkLocationTask != null) return;
-        int request = ++networkLocationSession;
-        locationRequested = true;
-        fitFavoritesOnLoad = false;
-        networkLocationButton.setEnabled(false);
-        networkLocationButton.setText("Ищем по Wi-Fi и вышкам…");
-        map.evaluateJavascript("beginNetworkLocation(" + request + ")", null);
-        android.content.Context context = getApplicationContext();
-        networkLocationTask = workers.submit(() -> {
-            BeaconLocation.Estimate estimate = null;
-            String error = "beaconDB не нашёл позицию по этим сетям.";
-            try {
-                estimate = BeaconLocation.locate(context);
-            } catch (BeaconLocation.NoSignalsException noSignals) {
-                error = "Телефон пока не видит достаточно точек Wi-Fi или вышек.";
-            } catch (IOException | JSONException unavailable) {
-                error = "Не удалось получить ответ от beaconDB.";
-            } catch (InterruptedException stopped) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-            BeaconLocation.Estimate result = estimate;
-            String message = error;
-            main.post(() -> {
-                if (request != networkLocationSession || !active || showBoard || isDestroyed()) return;
-                resetNetworkLocationButton();
-                if (result == null) {
-                    map.evaluateJavascript("cancelNetworkLocation()", null);
-                    Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-                } else {
-                    map.evaluateJavascript("showNetworkLocation(" + request + "," + result.latitude() + ","
-                            + result.longitude() + "," + result.accuracy() + ")", null);
-                }
-            });
-        });
-    }
-
-    private void cancelNetworkLocation() {
-        networkLocationSession++;
-        if (networkLocationTask != null) networkLocationTask.cancel(true);
-        resetNetworkLocationButton();
-        if (mapReady) map.evaluateJavascript("cancelNetworkLocation()", null);
-    }
-
-    private void resetNetworkLocationButton() {
-        networkLocationTask = null;
-        networkLocationButton.setEnabled(true);
-        networkLocationButton.setText("Найти по Wi-Fi и вышкам");
     }
 
     private boolean hasLocationPermission() {

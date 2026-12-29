@@ -35,7 +35,6 @@ const vehicleRoute = L.featureGroup().addTo(map);
 map.createPane('userLocation').style.zIndex = 625;
 const locationIcon = L.divIcon({className: 'user-location-dot', iconSize: [20, 20], iconAnchor: [10, 10]});
 const locationLayer = L.layerGroup().addTo(map);
-const networkLocationLayer = L.layerGroup().addTo(map);
 const vehicleLayers = new Map([
     ['YANDEX', {label: 'Яндекс Карты', layer: L.layerGroup().addTo(map), markers: []}],
     ['VOLGA', {label: 'Волга', layer: L.layerGroup().addTo(map), markers: []}],
@@ -700,40 +699,6 @@ window.setVehicles = function (source, routes) {
 };
 
 let locationRequest;
-let networkLocationRequest;
-
-window.beginNetworkLocation = function (request) {
-    networkLocationRequest = {request, center: true};
-    networkLocationLayer.clearLayers();
-};
-
-window.cancelNetworkLocation = function () {
-    networkLocationRequest = undefined;
-    networkLocationLayer.clearLayers();
-};
-
-window.showNetworkLocation = function (request, lat, lng, accuracy) {
-    if (networkLocationRequest?.request !== request) return;
-    const {center} = networkLocationRequest;
-    networkLocationRequest = undefined;
-    const fix = locationRequest?.fix;
-    const age = fix ? Date.now() - fix.timestamp : Infinity;
-    if (age >= 0 && age <= 15000 && fix.accuracy <= accuracy) {
-        TverBus.networkLocationShown(request, false, 0);
-        return;
-    }
-    locationLayer.clearLayers();
-    const point = L.latLng(lat, lng);
-    const area = L.circle(point, {pane: 'userLocation', radius: accuracy, color: '#3e8783',
-        weight: 2, dashArray: '5 5', fillOpacity: 0.18}).addTo(networkLocationLayer);
-    area.bindTooltip('Примерное местоположение · beaconDB');
-    if (center) {
-        map.setMaxBounds(catalogBounds.contains(point) ? catalogBounds : null);
-        map.fitBounds(area.getBounds(), {maxZoom: 16, padding: [24, 24]});
-    }
-    TverBus.networkLocationShown(request, true, Math.round(accuracy));
-};
-
 window.stopLeafletLocation = function () {
     locationRequest = undefined;
     map.stopLocate();
@@ -777,7 +742,6 @@ map.on('locationfound', event => {
         TverBus.walkingLocation(session, latlng.lat, latlng.lng, accuracy);
         return;
     }
-    networkLocationLayer.clearLayers();
     locationLayer.clearLayers();
     L.circle(latlng, {pane: 'userLocation', radius: accuracy, color: '#1762c4',
         weight: 1, fillOpacity: 0.14, interactive: false}).addTo(locationLayer);
@@ -789,7 +753,6 @@ map.on('locationfound', event => {
 
 map.on('dragstart', () => {
     if (locationRequest && !locationRequest.forWalk) locationRequest.center = false;
-    if (networkLocationRequest) networkLocationRequest.center = false;
 });
 
 map.on('locationerror', event => {
