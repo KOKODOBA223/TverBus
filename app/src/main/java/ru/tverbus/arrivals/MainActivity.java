@@ -98,8 +98,8 @@ public final class MainActivity extends Activity {
 
     private static final Palette LIGHT = new Palette(0xFFF8F8F2, 0xFFFFFFFF, 0xFF142D25, 0xFF50675D,
             0xFF126449, 0xFFE8F2EB, 0xFFDCE7DF, 0xFFF2F6F1, 0xFF9E333C, 0xFFFBEDEF, 0xFFB8C9BE);
-    private static final Palette DARK = new Palette(0xFF111915, 0xFF19241E, 0xFFF0F6F1, 0xFFB2C5B8,
-            0xFF8DE1B7, 0xFF243C30, 0xFF35493D, 0xFF1E2C24, 0xFFFFADB3, 0xFF492A30, 0xFF708A7B);
+    private static final Palette DARK = new Palette(0xFF101714, 0xFF19241F, 0xFFEFF7F3, 0xFF93AFA0,
+            0xFF78E5B0, 0xFF22332B, 0xFF35493D, 0xFF1E2C24, 0xFFFFADB3, 0xFF492A30, 0xFF708A7B);
     private static final int WHITE = 0xFFFFFFFF;
     private static final int HERO = 0xFF133D33;
     private static final int ETA_PANEL = 0xFF17352E;
@@ -108,8 +108,7 @@ public final class MainActivity extends Activity {
     private static final int MAX_VISIBLE_ARRIVALS = 6;
     private static final int LOCATION_PERMISSION_REQUEST = 41;
     private static final int NOTIFICATION_PERMISSION_REQUEST = 42;
-    private static final long VEHICLE_REFRESH_MS = 30_000;
-    private static final long VOLGA_REFRESH_MS = 15_000;
+    private static final long VEHICLE_REFRESH_MS = 15_000;
     private static final String ASSET_HOST = "appassets.androidplatform.net";
     private static final String MAP_URL = "https://" + ASSET_HOST + "/assets/map.html";
     private static final String OSM_CREDIT = "https://www.openstreetmap.org/copyright";
@@ -166,7 +165,13 @@ public final class MainActivity extends Activity {
     private Future<?> loadingFavoriteLines;
     private int favoriteLineGeneration;
     private LinearLayout mapScreen;
+    private LinearLayout floatingHeader;
+    private LinearLayout floatingFooter;
     private LinearLayout routePanel;
+    private LinearLayout favoriteStrip;
+    private android.widget.HorizontalScrollView favoriteScroller;
+    private LinearLayout panelBody;
+    private int panelLevel = 1;
     private LinearLayout routeChoices;
     private ScrollView routeScroll;
     private TextView routePanelTitle;
@@ -580,42 +585,42 @@ public final class MainActivity extends Activity {
 
     private void buildMap() {
         mapScreen = column();
-        mapScreen.setPadding(dp(12), dp(4), dp(12), dp(8));
+        floatingFooter = column();
         LinearLayout heading = column();
-        heading.setPadding(dp(8), dp(8), dp(8), dp(14));
-        add(mapScreen, heading, 0);
+        floatingHeader = heading;
+        heading.setPadding(dp(6), dp(5), dp(6), dp(5));
+        heading.setBackground(shape(colors.card() & 0xF5FFFFFF, 23));
+        heading.setElevation(dp(5));
         LinearLayout titleBar = row();
         add(heading, titleBar, 0);
-        Button layers = compactMapToolbar
-                ? iconButton(R.drawable.ic_map_settings, "Открыть настройки", colors.pale(), colors.accent())
-                : button("Настройки");
-        layers.setContentDescription("Открыть настройки");
-        layers.setTooltipText("Настройки");
-        int actionWidth = compactMapToolbar ? touchSize() : -2;
-        titleBar.addView(layers, new LinearLayout.LayoutParams(actionWidth, -2));
-        citySearchButton = compactMapToolbar
-                ? iconButton(R.drawable.ic_map_search, "Поиск автобуса", colors.pale(), colors.accent())
-                : button("Поиск");
-        citySearchButton.setTooltipText("Поиск автобуса");
+        Button layers = button("Меню");
+        citySearchButton = button(searchLabel(), colors.card(), colors.muted());
+        setButtonIcon(citySearchButton, R.drawable.ic_map_search, colors.accent());
+        citySearchButton.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        citySearchButton.setSingleLine(true);
+        citySearchButton.setEllipsize(android.text.TextUtils.TruncateAt.END);
         citySearchButton.setEnabled(false);
         citySearchButton.setOnClickListener(view -> searchCityRoute());
-        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(actionWidth, -2);
-        searchParams.setMarginStart(dp(4));
-        titleBar.addView(citySearchButton, searchParams);
-        FrameLayout favoriteRoutesSlot = new FrameLayout(this);
-        titleBar.addView(favoriteRoutesSlot, new LinearLayout.LayoutParams(0, -2, 1));
+        titleBar.addView(citySearchButton, new LinearLayout.LayoutParams(0, touchSize(), 1));
         showFavoriteRoutes = new CheckBox(this);
-        showFavoriteRoutes.setText("Избранные\nмаршруты");
+        showFavoriteRoutes.setText("");
         showFavoriteRoutes.setContentDescription("Отображать избранные маршруты");
         showFavoriteRoutes.setTooltipText("Отображать избранные маршруты");
         showFavoriteRoutes.setTextColor(colors.ink());
         showFavoriteRoutes.setTextSize(textSize(12));
         showFavoriteRoutes.setButtonTintList(ColorStateList.valueOf(colors.accent()));
         showFavoriteRoutes.setMinHeight(touchSize());
-        showFavoriteRoutes.setPadding(dp(2), 0, dp(7), 0);
+        showFavoriteRoutes.setPadding(0, 0, 0, 0);
+        showFavoriteRoutes.setMinimumWidth(0);
+        showFavoriteRoutes.setMinWidth(0);
+        showFavoriteRoutes.setBackground(null);
+        showFavoriteRoutes.setGravity(Gravity.CENTER_VERTICAL);
         showFavoriteRoutes.setChecked(preferences.getBoolean("map_favorite_routes", false));
-        favoriteRoutesSlot.addView(showFavoriteRoutes,
-                new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL));
+        FrameLayout toggleSlot = new FrameLayout(this);
+        toggleSlot.addView(showFavoriteRoutes, new FrameLayout.LayoutParams(-2, -1, Gravity.CENTER));
+        toggleSlot.setOnClickListener(view -> showFavoriteRoutes.performClick());
+        toggleSlot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        titleBar.addView(toggleSlot, new LinearLayout.LayoutParams(touchSize(), touchSize()));
         showFavoriteRoutes.setOnCheckedChangeListener((view, checked) -> {
             preferences.edit().putBoolean("map_favorite_routes", checked).apply();
             restartFavoriteLayers(true);
@@ -630,15 +635,14 @@ public final class MainActivity extends Activity {
         Button theme = button(themeButtonLabel());
         theme.setOnClickListener(view -> chooseTheme(theme));
         LinearLayout vehicleControls = column();
-        ScrollView settingsScroll = cappedScroll(0.52f);
-        settingsScroll.addView(vehicleControls, new ScrollView.LayoutParams(-1, -2));
-        settingsScroll.setVisibility(View.GONE);
-        add(heading, settingsScroll, 0);
+        add(vehicleControls, text("Автобусы на карте", 15, colors.ink(), true), 0);
         addVehicleControls(vehicleControls);
-        add(vehicleControls, theme, 4);
         CheckBox approaching = new CheckBox(this);
         approaching.setText("Выделять автобусы к остановке");
         approaching.setTextColor(colors.ink());
+        approaching.setTextSize(textSize(14));
+        approaching.setMinHeight(touchSize());
+        approaching.setButtonTintList(ColorStateList.valueOf(colors.accent()));
         approaching.setChecked(preferences.getBoolean("approaching_buses", true));
         add(vehicleControls, approaching, 0);
         approaching.setOnCheckedChangeListener((view, checked) -> {
@@ -650,15 +654,19 @@ public final class MainActivity extends Activity {
             if (microRelease == null) checkMicroRelease(true);
             else downloadRelease(microRelease);
         });
-        add(vehicleControls, microReleaseButton, 4);
+        add(vehicleControls, text("Приложение", 15, colors.ink(), true), 12);
         Button offlineData = button("Расписание офлайн");
         offlineData.setOnClickListener(view -> showOfflineData());
-        add(vehicleControls, offlineData, 4);
+        addSettingsRow(vehicleControls, theme, R.drawable.ic_theme_sun);
+        addSettingsRow(vehicleControls, offlineData, R.drawable.ic_offline_schedule);
+        addSettingsRow(vehicleControls, microReleaseButton, R.drawable.ic_refresh_board);
+        layers.setContentDescription("Открыть настройки");
         layers.setOnClickListener(view -> {
-            boolean expand = settingsScroll.getVisibility() != View.VISIBLE;
-            settingsScroll.setVisibility(expand ? View.VISIBLE : View.GONE);
-            layers.setContentDescription(expand ? "Закрыть настройки" : "Открыть настройки");
-            if (expand) checkMicroRelease(false);
+            Sheet settings = sheet("Настройки", "");
+            add(settings.body(), vehicleControls, 0);
+            settings.dialog().setOnDismissListener(dialog -> settings.body().removeView(vehicleControls));
+            showSheet(settings);
+            checkMicroRelease(false);
         });
         mapStatus = text("Загружаем остановки…", 13, colors.muted(), false);
         add(heading, mapStatus, 3);
@@ -684,7 +692,7 @@ public final class MainActivity extends Activity {
 
         FrameLayout mapFrame = new FrameLayout(this);
         mapFrame.setBackground(shape(colors.pale(), 26));
-        mapFrame.setClipToOutline(true);
+        mapFrame.setClipToOutline(false);
         map = new WebView(this);
         map.setBackgroundColor(colors.pale());
         map.setContentDescription("Карта остановок Твери");
@@ -733,6 +741,7 @@ public final class MainActivity extends Activity {
             @Override public void onPageFinished(WebView view, String url) {
                 if (mapPageUrl.equals(url)) {
                     mapReady = true;
+                    updateMapInsets();
                     publishConnectivity();
                     map.evaluateJavascript("setApproaching(" + approaching.isChecked() + ")", null);
                     if (savedMapCamera != null) {
@@ -750,12 +759,91 @@ public final class MainActivity extends Activity {
         });
         mapFrame.addView(map, new FrameLayout.LayoutParams(-1, -1));
         FrameLayout.LayoutParams locationParams = new FrameLayout.LayoutParams(touchSize(), touchSize(),
-                Gravity.TOP | Gravity.START);
-        locationParams.setMargins(dp(12), dp(12), dp(12), dp(10));
+                Gravity.BOTTOM | Gravity.END);
+        locationParams.setMargins(0, 0, dp(10), dp(23));
         mapFrame.addView(locationButton, locationParams);
         mapScreen.addView(mapFrame, new LinearLayout.LayoutParams(-1, 0, 1f));
+        favoriteScroller = new android.widget.HorizontalScrollView(this);
+        favoriteScroller.setHorizontalScrollBarEnabled(false);
+        favoriteStrip = row();
+        favoriteScroller.addView(favoriteStrip);
+        add(floatingFooter, favoriteScroller, 0);
+        updateFavoriteStrip();
         buildRoutePanel();
+        LinearLayout navigation = row();
+        Button overview = button("Карта", colors.card(), colors.accent());
+        overview.setOnClickListener(view -> {
+            closeRoutePanel();
+            if (mapReady) map.evaluateJavascript("map.setView([56.86,35.91],14)", null);
+        });
+        Button saved = button("Избранное");
+        saved.setOnClickListener(view -> showFavorites());
+        for (Button item : new Button[]{overview, saved, layers}) {
+            item.setSingleLine(true);
+            item.setPadding(dp(3), 0, dp(3), 0);
+            item.setTextSize(textSize(13));
+            LinearLayout.LayoutParams slot = new LinearLayout.LayoutParams(0, touchSize(), item == saved ? 1.35f : 1f);
+            slot.setMarginStart(dp(2));
+            slot.setMarginEnd(dp(2));
+            navigation.addView(item, slot);
+        }
+        navigation.setBackground(shape(colors.card() & 0xF5FFFFFF, 28));
+        navigation.setPadding(dp(5), dp(5), dp(5), dp(5));
+        navigation.setElevation(dp(4));
+        add(floatingFooter, navigation, 5);
+        for (LinearLayout overlay : new LinearLayout[]{floatingHeader, floatingFooter}) {
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-1, -2,
+                    overlay == floatingHeader ? Gravity.TOP : Gravity.BOTTOM);
+            params.setMargins(dp(10), dp(9), dp(10), dp(9));
+            mapFrame.addView(overlay, params);
+            overlay.addOnLayoutChangeListener((v, l, t, right, bottom, ol, ot, or, ob) -> {
+                if (bottom - t != ob - ot) updateMapInsets();
+            });
+        }
         map.loadUrl(mapPageUrl);
+    }
+
+    private void updateMapInsets() {
+        int bottom = floatingFooter.getVisibility() == View.VISIBLE ? floatingFooter.getHeight() + dp(9) : 0;
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) locationButton.getLayoutParams();
+        if (params.bottomMargin != bottom + dp(24)) {
+            params.bottomMargin = bottom + dp(24);
+            locationButton.setLayoutParams(params);
+        }
+        if (!mapReady) return;
+        float density = getResources().getDisplayMetrics().density;
+        map.evaluateJavascript("window.setMapInsets?.(" + (floatingHeader.getHeight() + dp(9)) / density
+                + "," + bottom / density + ")", null);
+    }
+
+    private String searchLabel() {
+        return compactMapToolbar ? "Автобус, остановка" : "Автобус или остановка";
+    }
+
+    private void updateFavoriteStrip() {
+        favoriteStrip.removeAllViews();
+        for (Favorites.Entry entry : savedTrips) {
+            Button chip = button("№ " + entry.route() + "  ·  " + entry.label(), colors.card(), colors.accent());
+            chip.setSingleLine(true);
+            chip.setMaxWidth(dp(190));
+            chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            chip.setTextSize(textSize(13));
+            chip.setOnClickListener(view -> {
+                view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+                openBoard(stops.getOrDefault(entry.stop().id(), entry.stop()), entry.route(), null);
+            });
+            LinearLayout.LayoutParams slot = new LinearLayout.LayoutParams(-2, touchSize());
+            slot.setMarginEnd(dp(6));
+            favoriteStrip.addView(chip, slot);
+        }
+        favoriteScroller.setVisibility(savedTrips.isEmpty() || (routePanel != null && routePanel.isShown())
+                ? View.GONE : View.VISIBLE);
+    }
+
+    private void setPanelLevel(int level) {
+        panelLevel = Math.max(0, Math.min(2, level));
+        panelBody.setVisibility(panelLevel == 0 ? View.GONE : View.VISIBLE);
+        routeScroll.requestLayout();
     }
 
     private void buildRoutePanel() {
@@ -763,18 +851,31 @@ public final class MainActivity extends Activity {
             private float startX;
             private float startY;
             private boolean canOpenBoard;
+            private boolean dragHeader;
 
             @Override public boolean dispatchTouchEvent(MotionEvent event) {
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN -> {
+                        dragHeader = event.getY() <= touchSize() + dp(26);
                         canOpenBoard = mapEta != null && !showBoard;
                         startX = event.getRawX();
                         startY = event.getRawY();
                     }
-                    case MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> canOpenBoard = false;
+                    case MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> dragHeader = canOpenBoard = false;
                     case MotionEvent.ACTION_UP -> {
                         float up = startY - event.getRawY();
                         float sideways = Math.abs(event.getRawX() - startX);
+                        if (dragHeader && Math.abs(up) >= dp(28) && Math.abs(up) > sideways * 1.4f
+                                && (up < 0 || panelLevel == 0 || mapEta == null)) {
+                            MotionEvent cancel = MotionEvent.obtain(event);
+                            cancel.setAction(MotionEvent.ACTION_CANCEL);
+                            super.dispatchTouchEvent(cancel);
+                            cancel.recycle();
+                            performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+                            if (up < 0 && panelLevel == 0) closeRoutePanel();
+                            else setPanelLevel(panelLevel + (up > 0 ? 1 : -1));
+                            return true;
+                        }
                         if (canOpenBoard && mapEta != null && !showBoard && stop != null
                                 && up >= dp(36) && up > sideways * 1.4f) {
                             MotionEvent cancel = MotionEvent.obtain(event);
@@ -792,14 +893,21 @@ public final class MainActivity extends Activity {
             }
 
             @Override public boolean onTouchEvent(MotionEvent event) {
-                return mapEta != null || super.onTouchEvent(event);
+                return true;
             }
         };
         routePanel.setOrientation(LinearLayout.VERTICAL);
         routePanel.setBackground(outlined(colors.card(), 24));
         routePanel.setPadding(dp(12), dp(5), dp(12), dp(8));
         if (Build.VERSION.SDK_INT >= 28) routePanel.setAccessibilityPaneTitle("Маршруты остановки");
+        View grip = new View(this);
+        grip.setBackground(shape(colors.muted(), 3));
+        LinearLayout.LayoutParams gripSize = new LinearLayout.LayoutParams(dp(38), dp(4));
+        gripSize.gravity = Gravity.CENTER_HORIZONTAL;
+        gripSize.bottomMargin = dp(5);
+        routePanel.addView(grip, gripSize);
         LinearLayout header = row();
+        header.setOnClickListener(view -> setPanelLevel(panelLevel == 0 ? 1 : 0));
         routePanelBack = iconButton(R.drawable.ic_arrow_back, "Назад к автобусам на остановке",
                 colors.pale(), colors.accent());
         routePanelBack.setVisibility(View.GONE);
@@ -815,20 +923,34 @@ public final class MainActivity extends Activity {
         close.setOnClickListener(view -> closeRoutePanel());
         header.addView(close, new LinearLayout.LayoutParams(touchSize(), touchSize()));
         add(routePanel, header, 0);
+        panelBody = column();
+        add(routePanel, panelBody, 0);
         routePanelDirection = text("", 13, colors.muted(), false);
         routePanelDirection.setVisibility(View.GONE);
-        add(routePanel, routePanelDirection, 0);
+        add(panelBody, routePanelDirection, 0);
         routePanelStatus = text("", 12, colors.muted(), false);
-        add(routePanel, routePanelStatus, 0);
+        add(panelBody, routePanelStatus, 0);
         routeScroll = cappedScroll(0.26f);
         routeChoices = column();
         routeScroll.addView(routeChoices, new ScrollView.LayoutParams(-1, -2));
-        add(routePanel, routeScroll, 3);
+        add(panelBody, routeScroll, 3);
         routePanel.setVisibility(View.GONE);
-        add(mapScreen, routePanel, 5);
+        LinearLayout.LayoutParams panelParams = new LinearLayout.LayoutParams(-1, -2);
+        panelParams.setMargins(dp(6), dp(4), dp(6), dp(5));
+        mapScreen.addView(routePanel, panelParams);
         map.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (mapReady && bottom - top != oldBottom - oldTop) map.evaluateJavascript("resizeMap()", null);
         });
+    }
+
+    private void addSettingsRow(LinearLayout group, Button action, int icon) {
+        setButtonIcon(action, icon, colors.accent());
+        action.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        action.setCompoundDrawablePadding(dp(12));
+        action.setTextColor(colors.ink());
+        action.setBackground(new RippleDrawable(ColorStateList.valueOf(0x260A624A),
+                shape(colors.card(), 12), null));
+        add(group, action, 3);
     }
 
     private void addVehicleControls(LinearLayout heading) {
@@ -904,14 +1026,12 @@ public final class MainActivity extends Activity {
         for (Map.Entry<Source, CheckBox> layer : vehicleSwitches.entrySet()) {
             Source source = layer.getKey();
             if (!layer.getValue().isChecked()) continue;
-            long interval = source == Source.VOLGA ? VOLGA_REFRESH_MS : VEHICLE_REFRESH_MS;
             Long last = vehicleLastRequest.get(source);
-            long untilDue = last == null ? 0 : interval - (now - last);
+            long untilDue = last == null ? 0 : VEHICLE_REFRESH_MS - (now - last);
             if (untilDue > 0) {
                 refreshDelay = Math.min(refreshDelay, untilDue);
                 continue;
             }
-            refreshDelay = Math.min(refreshDelay, interval);
             if (!vehiclePending.add(source)) continue;
             vehicleLastRequest.put(source, now);
             vehicleWorkers.execute(() -> {
@@ -1504,9 +1624,9 @@ public final class MainActivity extends Activity {
 
     private void setCitySearchBusy(boolean busy) {
         citySearchButton.setEnabled(!busy);
-        citySearchButton.setContentDescription(busy ? "Ищем автобус" : "Поиск автобуса");
+        citySearchButton.setContentDescription(busy ? "Ищем автобус" : "Поиск автобуса или остановки");
         citySearchButton.setAlpha(busy ? 0.6f : 1f);
-        if (!compactMapToolbar) citySearchButton.setText(busy ? "Ищем…" : "Поиск");
+        citySearchButton.setText(busy ? "Ищем…" : searchLabel());
     }
 
     private void findCityRoute(String number) {
@@ -1623,15 +1743,43 @@ public final class MainActivity extends Activity {
     }
 
     public final class MapActions {
+        @JavascriptInterface public void mapDragging(boolean moving) {
+            main.post(() -> {
+                if (isDestroyed()) return;
+                for (View overlay : new View[]{floatingHeader, floatingFooter, locationButton}) {
+                    overlay.animate().alpha(moving ? 0f : 1f).setDuration(moving ? 120 : 200).start();
+                }
+            });
+        }
+
+        @JavascriptInterface public void placeFeedback() {
+            main.post(() -> map.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY));
+        }
+
         @JavascriptInterface public String readPlace(String key) {
             if (!"home".equals(key) && !"work".equals(key)) return "";
             return preferences.getString("place_" + key, "");
         }
 
-        @JavascriptInterface public void savePlace(String key, double lat, double lng) {
-            if (!"home".equals(key) && !"work".equals(key)) return;
-            if (!Double.isFinite(lat) || !Double.isFinite(lng) || Math.abs(lat) > 85 || Math.abs(lng) > 180) return;
-            preferences.edit().putString("place_" + key, "[" + lat + "," + lng + "]").apply();
+        @JavascriptInterface public String readPlaces() {
+            return preferences.getString("personal_places", "");
+        }
+
+        @JavascriptInterface public void writePlaces(String json) {
+            if (json == null) return;
+            try {
+                org.json.JSONArray places = new org.json.JSONArray(json);
+
+                for (int i = 0; i < places.length(); i++) {
+                    org.json.JSONObject place = places.getJSONObject(i);
+                    double lat = place.getDouble("lat");
+                    double lng = place.getDouble("lng");
+                    if (!Double.isFinite(lat) || !Double.isFinite(lng) || Math.abs(lat) > 85 || Math.abs(lng) > 180) return;
+                }
+                preferences.edit().putString("personal_places", json).apply();
+            } catch (org.json.JSONException invalid) {
+                // Keep the previous collection.
+            }
         }
 
         @JavascriptInterface public void walkingLocation(int session, double lat, double lng, double accuracy) {
@@ -1962,26 +2110,25 @@ public final class MainActivity extends Activity {
     }
 
     private TextView etaView() {
-        TextView eta = text("", 12, WHITE, true);
-        eta.setBackground(shape(ETA_PANEL, 8));
-        eta.setPadding(dp(6), dp(4), dp(6), dp(4));
+        TextView eta = text("", 13, colors.ink(), true);
+        eta.setPadding(0, dp(2), 0, dp(2));
         return eta;
     }
 
-    private static CharSequence plannedEta(Map<Source, Time> times, Instant now) {
+    private CharSequence plannedEta(Map<Source, Time> times, Instant now) {
         if (times.isEmpty()) return "По плану · —";
         return etaText(times, now);
     }
 
-    private static CharSequence etaText(Map<Source, Time> times, Instant now) {
+    private CharSequence etaText(Map<Source, Time> times, Instant now) {
         SpannableStringBuilder label = new SpannableStringBuilder();
         for (Source source : Source.values()) {
-            if (label.length() > 0) label.append(" · ");
-            label.append(switch (source) {
-                case YANDEX -> "Я: ";
-                case VOLGA -> "Во: ";
-                case BUSTIME -> "Bu: ";
-            });
+            if (label.length() > 0) label.append("   ");
+            int dot = label.length();
+            label.append("● ");
+            label.setSpan(new ForegroundColorSpan(sourceColor(source)), dot, dot + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            label.setSpan(new android.text.style.TtsSpan.TextBuilder(source.label).build(),
+                    dot, dot + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             Time time = times.get(source);
             if (time == null) {
                 label.append("—");
@@ -1990,7 +2137,7 @@ public final class MainActivity extends Activity {
             int start = label.length();
             label.append(waitLabel(time, now));
             if (time.kind() == Arrivals.Kind.PREDICTION) {
-                label.setSpan(new ForegroundColorSpan(LIVE_TIME), start, label.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                label.setSpan(new ForegroundColorSpan(darkTheme ? LIVE_TIME : 0xFF08713B), start, label.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
         }
         return label;
@@ -2072,7 +2219,7 @@ public final class MainActivity extends Activity {
     private ScrollView cappedScroll(float fraction) {
         ScrollView scroll = new ScrollView(this) {
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
-                int limit = (int) (getResources().getDisplayMetrics().heightPixels * fraction);
+                int limit = (int) (getResources().getDisplayMetrics().heightPixels * (this == routeScroll && panelLevel == 2 ? 0.48f : fraction));
                 if (MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED) {
                     limit = Math.min(limit, MeasureSpec.getSize(heightSpec));
                 }
@@ -2133,14 +2280,15 @@ public final class MainActivity extends Activity {
         tile.setPadding(dp(10), dp(9), dp(12), dp(9));
         tile.setMinimumHeight(dp(64));
         tile.setBackground(new RippleDrawable(ColorStateList.valueOf(0x22125A48),
-                outlined(selected ? colors.pale() : colors.surface(), 17), null));
+                eta == null ? outlined(selected ? colors.pale() : colors.surface(), 17)
+                        : shape(selected ? colors.pale() : colors.card(), 16), null));
         tile.setFocusable(true);
         TextView badge = text(number, 20, selected ? WHITE : colors.accent(), true);
         badge.setGravity(Gravity.CENTER);
         badge.setPadding(dp(7), dp(4), dp(7), dp(4));
         badge.setMinWidth(dp(51));
         badge.setMinHeight(dp(43));
-        badge.setBackground(shape(selected ? HERO : colors.card(), 12));
+        badge.setBackground(shape(selected ? HERO : colors.pale(), 13));
         tile.addView(badge, new LinearLayout.LayoutParams(-2, -2));
         LinearLayout labels = column();
         LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(0, -2, 1);
@@ -2311,6 +2459,7 @@ public final class MainActivity extends Activity {
     }
 
     private void selectMapRoute(String number) {
+        routePanel.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
         Stop selected = choosingStop;
         List<Route> loaded = choices;
         YandexStop yandex = chooserYandex;
@@ -2364,12 +2513,19 @@ public final class MainActivity extends Activity {
         chooserYandex = null;
         choiceForecasts.clear();
         stopMapArrivals();
+        favoriteScroller.setVisibility(savedTrips.isEmpty() ? View.GONE : View.VISIBLE);
+        floatingFooter.setVisibility(View.VISIBLE);
+        updateMapInsets();
         routePanel.animate().cancel();
         routePanel.setVisibility(View.GONE);
         publishRouteLine();
     }
 
     private void revealRoutePanel() {
+        favoriteScroller.setVisibility(View.GONE);
+        floatingFooter.setVisibility(View.GONE);
+        updateMapInsets();
+        setPanelLevel(1);
         if (routePanel.getVisibility() == View.VISIBLE) return;
         routePanel.setTranslationY(dp(18));
         routePanel.setAlpha(0f);
@@ -2395,6 +2551,7 @@ public final class MainActivity extends Activity {
     private void favoriteTripsChanged() {
         boolean firstSaved = savedTrips.isEmpty();
         savedTrips = favorites.entries();
+        updateFavoriteStrip();
         if (online) saveFavoriteSchedules();
         favoriteLines.clear();
         if (!showFavoriteRoutes.isChecked()) return;

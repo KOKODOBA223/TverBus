@@ -128,7 +128,7 @@ final class Bustime {
 
     private StopPage loadStopPage(Stop stop) throws IOException, JSONException {
         Instant now = Instant.now();
-        if (cachedPage != null && cachedStopId == stop.id() && now.isBefore(cachedAt.plusSeconds(25))) {
+        if (cachedPage != null && cachedStopId == stop.id() && now.isBefore(cachedAt.plusSeconds(12))) {
             return cachedPage;
         }
         if (retryAfter != null && now.isBefore(retryAfter)) {

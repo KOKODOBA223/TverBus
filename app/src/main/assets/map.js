@@ -36,9 +36,9 @@ map.createPane('userLocation').style.zIndex = 625;
 const locationIcon = L.divIcon({className: 'user-location-dot', iconSize: [20, 20], iconAnchor: [10, 10]});
 const locationLayer = L.layerGroup().addTo(map);
 const vehicleLayers = new Map([
-    ['YANDEX', {label: 'Яндекс Карты', layer: L.layerGroup().addTo(map), markers: []}],
-    ['VOLGA', {label: 'Волга', layer: L.layerGroup().addTo(map), markers: []}],
-    ['BUSTIME', {label: 'Bustime', layer: L.layerGroup().addTo(map), markers: []}]
+    ['YANDEX', {color: '#be303c', label: 'Яндекс Карты', layer: L.layerGroup().addTo(map), markers: []}],
+    ['VOLGA', {color: '#1d5dba', label: 'Волга', layer: L.layerGroup().addTo(map), markers: []}],
+    ['BUSTIME', {color: '#117746', label: 'Bustime', layer: L.layerGroup().addTo(map), markers: []}]
 ]);
 let active;
 function highlightStop(marker) {
@@ -65,6 +65,8 @@ function refreshBusIndicators() {
         for (const bus of entry.markers) {
             const age = bus.fixTime ? Math.max(0, (Date.now() - bus.fixTime) / 1000) : null;
             const stale = age !== null && age >= 60;
+            const elapsed = age ?? (Date.now() - bus.receivedAt) / 1000;
+            bus.badge.style.filter = 'grayscale(' + Math.max(0, Math.min(1, (elapsed - 30) / 60)) + ')';
             let approaching;
             let sameSide = !arrivalFocus;
             if (arrivalFocus && (!arrivalFocus.number || arrivalFocus.number === bus.number)
@@ -74,7 +76,7 @@ function refreshBusIndicators() {
                     const distance = meters(point, arrivalFocus.point);
                     if (distance > 35) return false;
                     for (const marker of stopMarkers.values()) {
-                        const other = marker.getLatLng();
+                        const other = marker.operatorPoint;
                         const location = [other.lat, other.lng];
                         if (meters(location, arrivalFocus.point) > 3 && meters(point, location) + 3 < distance) return false;
                     }
@@ -93,8 +95,7 @@ function refreshBusIndicators() {
                 }
                 if (matches.length && matches.every(value => value === matches[0])) approaching = matches[0];
             }
-            const icon = bus.marker.getElement();
-            if (icon) icon.style.visibility = sameSide ? '' : 'hidden';
+            bus.sameSide = sameSide;
             bus.badge.classList.toggle('bus-approaching', showApproaching && !stale && approaching === true);
             bus.badge.classList.toggle('bus-muted', stale || showApproaching && approaching === false);
             if (bus.freshness) {
@@ -107,6 +108,7 @@ function refreshBusIndicators() {
             }
         }
     }
+    mergeVehicleMarkers();
 }
 window.setApproaching = function (enabled) {
     showApproaching = enabled;
@@ -129,15 +131,72 @@ map.on('moveend', () => {
 const roadAttribution = '<a href="https://www.openstreetmap.org/fixthemap">Исправить карту</a>';
 let roadAttributionVisible = false;
 
+const directionMarks = L.layerGroup().addTo(map);
+let previewSegments = null;
+
+function drawDirections() {
+    directionMarks.clearLayers();
+    if (map.getZoom() < 13) return;
+    const paths = previewSegments || (selectedRoute?.visible ? selectedRoute.segments : []);
+    const bounds = map.getBounds().pad(0.1);
+    const used = new Set();
+    for (const path of paths) {
+        let remaining = 54;
+        for (let i = 1; i < path.length; i++) {
+            const a = map.latLngToLayerPoint(path[i - 1]);
+            const b = map.latLngToLayerPoint(path[i]);
+            const length = a.distanceTo(b);
+            if (!length) continue;
+            while (remaining <= length) {
+                const point = between(path[i - 1], path[i], remaining / length);
+                remaining += 108;
+                if (!bounds.contains(point)) continue;
+                const pixel = map.latLngToLayerPoint(point);
+                const cell = Math.floor(pixel.x / 52) + ':' + Math.floor(pixel.y / 52);
+                if (used.has(cell)) continue;
+                used.add(cell);
+                const angle = Math.atan2(b.y - a.y, b.x - a.x);
+                const icon = L.divIcon({className: 'route-chevron', iconSize: [12,12],
+                    html: '<i style="transform:rotate(' + angle + 'rad)"></i>'});
+                L.marker(point, {icon, pane:'vehicleRoute', interactive:false, keyboard:false}).addTo(directionMarks);
+            }
+            remaining -= length;
+        }
+    }
+}
+map.on('moveend', drawDirections);
+
+function drawProgress(track, bus) {
+    const point = bus.marker.getLatLng();
+    let best;
+    for (const path of track.segments) {
+        const hit = projectOnLine([point.lat, point.lng], path);
+        if (!hit || hit.distance > 45 || (best && hit.distance >= best.distance)) continue;
+        if (Number.isFinite(bus.bearing) && Math.abs(turnAngle(bus.bearing, hit.bearing)) > 75) continue;
+        best = {...hit, path};
+    }
+    const color = darkMap ? '#ffd16f' : '#ad5c07';
+    if (!best) {
+        drawLine(vehicleRoute, track.segments, track.approximate, 'vehicleRoute', color);
+        return track.segments;
+    }
+    const ahead = track.segments.map(path => path === best.path
+        ? [best.point, ...path.slice(best.index + 1)] : path);
+    drawLine(vehicleRoute, ahead, track.approximate, 'vehicleRoute', color);
+    L.polyline([...best.path.slice(0, best.index + 1), best.point],
+        {pane:'vehicleRoute', color, weight:5, opacity:0.36, interactive:false}).addTo(vehicleRoute);
+    return ahead;
+}
+
 function drawLine(group, segments, approximate, pane, color) {
     group.clearLayers();
     if (!segments.length) return;
     const style = {pane, interactive: false, smoothFactor: 0};
-    if (!approximate) {
-        L.polyline(segments, {...style, color: darkMap ? '#131d17' : '#fff', weight: 8, opacity: 0.95})
+    {
+        L.polyline(segments, {...style, color: darkMap ? '#131d17' : '#fff', weight: 9, opacity: approximate ? 0.45 : 0.95})
             .addTo(group);
     }
-    L.polyline(segments, {...style, color, weight: approximate ? 4 : 5,
+    L.polyline(segments, {...style, color, weight: approximate ? 5 : 6,
         opacity: 0.95, dashArray: approximate ? '7 7' : null}).addTo(group);
 }
 
@@ -187,8 +246,10 @@ function drawBusPreview() {
             : waiting ? 'Загружаем направление…' : 'Направление на карте не подтверждено';
     }
     const route = track;
-    drawLine(vehicleRoute, route ? route.segments : [], route && route.approximate,
-        'vehicleRoute', darkMap ? '#ffd16f' : '#ad5c07');
+    vehicleRoute.clearLayers();
+    previewSegments = route?.segments.length ? drawProgress(route, bus) : null;
+    map.getPane('routeLine').style.opacity = previewSegments ? '0.14' : '1';
+    drawDirections();
     updateRoadAttribution(route);
     filterStops(route && route.stopPoints.length ? route.stopPoints : selectedRoute?.stopPoints);
 }
@@ -222,7 +283,7 @@ function filterStops(points) {
             let nearest;
             let limit = 65;
             for (const marker of stopMarkers.values()) {
-                const position = marker.getLatLng();
+                const position = marker.operatorPoint;
                 const distance = meters(point, [position.lat, position.lng]);
                 if (distance < limit) {
                     limit = distance;
@@ -315,7 +376,10 @@ window.setStops = function (rows, paths = []) {
     rows.forEach(([id, lat, lng, name]) => {
         const label = document.createElement('span');
         label.textContent = name;
-        const marker = L.marker([lat, lng], {pane: 'stops', icon: stopIcon, title: name, alt: name, keyboard: true});
+        // Use platform geometry for the map and operator geometry for route matching.
+        const position = platformCoordinates[id] || [lat, lng];
+        const marker = L.marker(position, {pane: 'stops', icon: stopIcon, title: name, alt: name, keyboard: true});
+        marker.operatorPoint = L.latLng(lat, lng);
         marker.bindTooltip(label, {direction: 'top'});
         marker.on('click', () => {
             highlightStop(marker);
@@ -331,6 +395,24 @@ window.setStops = function (rows, paths = []) {
     drawOfflineNetwork();
     drawBusPreview();
 };
+
+window.setMapInsets = function (top, bottom) {
+    const style = map.getContainer().style;
+    style.setProperty('--top-ui', top + 'px');
+    style.setProperty('--bottom-ui', bottom + 'px');
+};
+let restoreControls;
+map.on('dragstart', () => {
+    clearTimeout(restoreControls);
+    map.getContainer().classList.add('moving-map');
+    TverBus.mapDragging(true);
+});
+map.on('dragend', () => {
+    restoreControls = setTimeout(() => {
+        map.getContainer().classList.remove('moving-map');
+        TverBus.mapDragging(false);
+    }, 350);
+});
 
 window.resizeMap = function () {
     map.invalidateSize({pan: true, animate: false});
@@ -376,7 +458,10 @@ window.setFavoriteRoutes = function (routes) {
             labelsByStop.set(key, labels);
         }
         const badge = document.createElement('span');
-        badge.textContent = number;
+        const digits = document.createElement('span');
+    digits.className = 'bus-number';
+    digits.textContent = number;
+    badge.append(digits);
         badge.style.backgroundColor = color;
         labels.append(badge);
     });
@@ -405,10 +490,91 @@ window.fitFavoriteRoutes = function () {
     }
 };
 
+// A provider's vehicle IDs only identify vehicles inside that provider.
+function compatibleBuses(a, b) {
+    if (a.source === b.source || a.number !== b.number) return false;
+    if (Math.abs(a.observedAt - b.observedAt) > 20000) return false;
+    const distance = meters(a.target, b.target);
+    if (!Number.isFinite(a.bearing) || !Number.isFinite(b.bearing)) return distance <= 10;
+    return distance <= 38 && Math.abs(turnAngle(a.bearing, b.bearing)) <= 40;
+}
+
+function mergeVehicleMarkers() {
+    const now = Date.now();
+    const routes = new Map();
+    for (const entry of vehicleLayers.values()) {
+        for (const bus of entry.markers) {
+            bus.merged = false;
+            bus.observedAt = bus.fixTime || bus.receivedAt;
+            if (!routes.has(bus.number)) routes.set(bus.number, []);
+            routes.get(bus.number).push(bus);
+        }
+    }
+    for (const buses of routes.values()) {
+        const eligible = buses.filter(bus => bus.sameSide && now - bus.observedAt < 60000);
+        const matches = new Map();
+        for (const bus of eligible) {
+            const candidates = new Map();
+            for (const other of eligible) {
+                if (!compatibleBuses(bus, other)) continue;
+                // Two nearby candidates from one layer make this match ambiguous.
+                candidates.set(other.source, candidates.has(other.source) ? null : other);
+            }
+            matches.set(bus, candidates);
+        }
+        const used = new Set();
+        for (const bus of buses) {
+            if (used.has(bus)) continue;
+            const group = [bus];
+            for (const other of matches.get(bus)?.values() || []) {
+                if (!other || used.has(other)) continue;
+                if (group.every(member => matches.get(other).get(member.source) === member
+                        && matches.get(member).get(other.source) === other)) group.push(other);
+            }
+            const primary = group.find(item => item === openBusPopup?.bus) ||
+                group.reduce((best, item) => item.fixTime > best.fixTime ? item : best);
+            const labels = group.map(item => vehicleLayers.get(item.source).label).join(' · ');
+            const colors = group.map(item => vehicleLayers.get(item.source).color);
+            for (const item of group) {
+                used.add(item);
+                item.merged = item !== primary;
+                const element = item.marker.getElement();
+                if (element) {
+                    element.style.visibility = item.sameSide && !item.merged ? '' : 'hidden';
+                    element.title = labels + ' · автобус № ' + item.number;
+                }
+            }
+            primary.providers = labels;
+            if (primary.provider) primary.provider.textContent = labels;
+            const stops = colors.length === 3
+                ? [colors[0] + ' 19%', colors[1] + ' 48% 54%', colors[2] + ' 81%']
+                : [colors[0] + ' 25%', colors[1] + ' 75%'];
+            if (primary.palette !== labels) {
+                if (primary.palette && !reduceMotion.matches) {
+                    const previous = document.createElement('span');
+                    previous.className = 'bus-previous';
+                    previous.style.background = getComputedStyle(primary.badge).background;
+                    primary.badge.append(previous);
+                    const fade = previous.animate([{opacity:1},{opacity:0}], {duration:320});
+                    fade.onfinish = () => previous.remove();
+                }
+                primary.palette = labels;
+            }
+            if (colors.length > 1) {
+                primary.badge.style.setProperty('--bus-color', 'linear-gradient(115deg,' + stops.join(',') + ')');
+            } else {
+                primary.badge.style.removeProperty('--bus-color');
+            }
+        }
+    }
+    spreadVehicleMarkers();
+}
+
 function spreadVehicleMarkers() {
     const groups = [];
     for (const [source, entry] of vehicleLayers) {
         for (const bus of entry.markers) {
+            if (bus.merged || !bus.sameSide) continue;
             const point = map.latLngToLayerPoint(bus.marker.getLatLng());
             let group = groups.find(items => items[0].point.distanceTo(point) < 17
                 && items.every(item => item.source !== source || item.number !== bus.number));
@@ -428,20 +594,25 @@ function spreadVehicleMarkers() {
 }
 
 function updateStopScale() {
-    map.getPane('stops').classList.toggle('stops-compact', map.getZoom() < 15);
+    const scale = Math.max(0.35, Math.min(1, 1 + (map.getZoom() - 17) * 0.13));
+    map.getPane('stops').style.setProperty('--stop-scale', String(scale));
 }
-map.on('zoomend', updateStopScale);
+map.on('zoom', updateStopScale);
 updateStopScale();
 map.on('zoomend', spreadVehicleMarkers);
 map.on('popupopen', event => {
     if (!event.popup.bus) return;
     openBusPopup = event.popup;
+    openBusPopup.bus.badge.classList.add('bus-selected');
+    map.getContainer().classList.add('inspecting-bus');
     drawBusPreview();
     const close = event.popup.getElement().querySelector('.leaflet-popup-close-button');
     if (close) close.setAttribute('aria-label', 'Закрыть карточку автобуса');
 });
 map.on('popupclose', event => {
     if (event.popup !== openBusPopup) return;
+    openBusPopup.bus.badge.classList.remove('bus-selected');
+    map.getContainer().classList.remove('inspecting-bus');
     openBusPopup = undefined;
     drawBusPreview();
 });
@@ -545,6 +716,7 @@ function advanceBuses(now) {
         const progress = Math.min(1, (now - movement.started) / movement.duration);
         if (progress === 1) {
             placeBus(bus, bus.target);
+            if (openBusPopup?.bus === bus) drawBusPreview();
             movingBuses.delete(bus);
             continue;
         }
@@ -591,6 +763,7 @@ function updateBus(bus, sample, now) {
     if (reduceMotion.matches || direct < 2 || direct > 850 || (variantChanged && direct > 150)) {
         movingBuses.delete(bus);
         placeBus(bus, bus.target);
+        if (openBusPopup?.bus === bus) drawBusPreview();
         return;
     }
     const points = movementPath(bus, origin, bus.target, direct);
@@ -599,7 +772,7 @@ function updateBus(bus, sample, now) {
         total += meters(points[i], point);
         return total;
     });
-    bus.movement = {points, lengths, total, leg: 0, started: now, duration: Math.max(1400, Math.min(10500, total * 75))};
+    bus.movement = {points, lengths, total, leg: 0, started: now, duration: Math.max(650, Math.min(3500, total * 35))};
     movingBuses.add(bus);
     if (!animationFrame) animationFrame = requestAnimationFrame(advanceBuses);
 }
@@ -628,7 +801,8 @@ function createBus(entry, source, sample) {
         const title = document.createElement('strong');
         title.textContent = 'Автобус № ' + number;
         const provider = document.createElement('span');
-        provider.textContent = entry.label;
+        bus.provider = provider;
+        provider.textContent = bus.providers || entry.label;
         bus.destination = document.createElement('span');
         bus.destination.className = 'bus-destination';
         bus.freshness = document.createElement('span');
@@ -638,7 +812,7 @@ function createBus(entry, source, sample) {
         copy.textContent = 'Скопировать данные';
         const copyDetails = () => {
             const track = bus.variant ? trackFor(number, bus.variant) : nearbyTrack(bus);
-            const details = ['Автобус № ' + number, 'Позиция: ' + entry.label,
+            const details = ['Автобус № ' + number, 'Позиция: ' + (bus.providers || entry.label),
                 'Направление: ' + (track && track.destination || bus.variant || 'неизвестно'),
                 'Линия: ' + (track && track.segments.length
                     ? (track.approximate ? 'примерная, OSRM' : 'геометрия Яндекса') : 'нет данных'),
@@ -675,7 +849,7 @@ window.setVehicles = function (source, routes) {
     const samples = [];
     for (const [number, positions] of routes) {
         for (const [lat, lng, bearing, id = '', variant = '', fixTime = 0, direction = -1] of positions) {
-            samples.push({number, target: [lat, lng], bearing, id, variant, fixTime, direction});
+            samples.push({number, receivedAt: Date.now(), target: [lat, lng], bearing, id, variant, fixTime, direction});
         }
     }
     const now = performance.now();
@@ -685,16 +859,17 @@ window.setVehicles = function (source, routes) {
                 || !sample.id && nearestAnonymous(bus, samples) !== sample)) bus = undefined;
         if (!bus) return createBus(entry, source, sample);
         seen.add(bus);
+        bus.receivedAt = sample.receivedAt;
         updateBus(bus, sample, now);
         return bus;
     });
     for (const bus of previous) {
         if (!seen.has(bus)) {
             movingBuses.delete(bus);
+            if (openBusPopup?.bus === bus) map.closePopup();
             entry.layer.removeLayer(bus.marker);
         }
     }
-    spreadVehicleMarkers();
     refreshBusIndicators();
 };
 
@@ -778,29 +953,133 @@ window.restoreMapCamera = function (state) {
     map.setView(center, state.zoom);
 };
 
-// Personal places stay separate from the transit layers.
+// Personal places
 (() => {
-    const names = {home: 'Дом', work: 'Работа'};
     const paths = {
         home: 'M3 11 12 3l9 8M5 10v11h5v-7h4v7h5V10',
         work: 'M9 7V4h6v3M3 7h18v13H3zM3 12q9 4 18 0M12 13v2',
+        star: 'm12 3 3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1z',
+        shop: 'M4 10v11h16V10M3 10l2-7h14l2 7q-3 4-6 0-3 4-6 0-3 4-6 0',
+        school: 'M2 9l10-6 10 6-10 6zM6 12v6q6 5 12 0v-6M22 9v8',
+        health: 'M9 3h6v6h6v6h-6v6H9v-6H3V9h6z',
+        park: 'M12 22v-8M6 15q-6-4 0-9 2-7 6-3 5-2 7 4 5 5-1 8z',
+        cafe: 'M4 8h13v7q0 5-6 5H10q-6 0-6-5zM17 9h2q5 4-2 6M8 3v2M13 3v2',
         edit: 'M4 16 16 4q2-2 4 0t0 4L8 20l-5 1zM14 6l4 4'
     };
+    const labels = {home:'Дом', work:'Работа', star:'Избранное', shop:'Магазин', school:'Учёба', health:'Медицина', park:'Парк', cafe:'Кафе'};
+    const extraIcons = {
+  "heart": [
+    "Близкие",
+    "M12 21 3 12C-2 4 7 0 12 7c5-7 14-3 9 5Z"
+  ],
+  "book": [
+    "Библиотека",
+    "M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"
+  ],
+  "sport": [
+    "Спорт",
+    "M2 10v4m3-8v12m3-9v6m8-6v6m3-9v12m3-8v4M8 12h8"
+  ],
+  "car": [
+    "Парковка",
+    "M5 21V3h8a6 6 0 0 1 0 12H5"
+  ],
+  "food": [
+    "Ресторан",
+    "M4 3v6q3 5 6 0V3M7 3v18M19 21V3q-6 3-4 11h4"
+  ],
+  "train": [
+    "Вокзал",
+    "M6 17V4q6-3 12 0v13H6M6 11h12M9 14h.1m5.9 0h.1M9 17l-4 5m10-5 4 5"
+  ],
+  "plane": [
+    "Аэропорт",
+    "M10 9V4q2-5 4 0v5l8 5v2l-8-2v4l2 3-4-1-4 1 2-3v-4l-8 2v-2Z"
+  ],
+  "sun": [
+    "Отдых",
+    "M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"
+  ],
+  "music": [
+    "Музыка",
+    "M9 17V5l11-2v12M9 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0m11-2a3 3 0 1 1-6 0 3 3 0 1 1 6 0"
+  ],
+  "camera": [
+    "Фото",
+    "M3 7h5l2-3h4l2 3h5v13H3zM16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"
+  ],
+  "bank": [
+    "Банк",
+    "M2 9l10-6 10 6H2M6 12v6m6-6v6m6-6v6M3 21h18"
+  ],
+  "box": [
+    "Пункт выдачи",
+    "M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M8 5l9 5"
+  ],
+  "gift": [
+    "Подарки",
+    "M3 8h18v5H3zM5 13v8h14v-8M12 21V8C1 8 8-3 12 8c4-11 11 0 0 0"
+  ],
+  "flag": [
+    "Цель",
+    "M5 22V4q4-3 8 0t7 0v10q-3 3-7 0t-8 0"
+  ],
+  "water": [
+    "Бассейн",
+    "M2 16q3-3 6 0t6 0 7 0M2 21q3-3 6 0t6 0 7 0M6 13V5q0-4 4-2m4 10V5q0-4 4-2M6 7h8M6 11h8"
+  ],
+  "bike": [
+    "Велосипед",
+    "M9 16a4 4 0 1 1-8 0 4 4 0 1 1 8 0m14 0a4 4 0 1 1-8 0 4 4 0 1 1 8 0M5 16l5-8h6l-5 8-3-11H6m13 11L15 4h3"
+  ],
+  "mail": [
+    "Почта",
+    "M3 5h18v14H3zM3 6l9 7 9-7"
+  ],
+  "mountain": [
+    "Природа",
+    "M2 20 11 4l5 9 2-3 5 10zM8 10l3 2 3-2"
+  ],
+  "hotel": [
+    "Гостиница",
+    "M3 4v17m0-5h18v5M3 12h18v4M7 9h1m4 2V7h6l3 4"
+  ],
+  "tools": [
+    "Мастерская",
+    "M14 4q-5 2-3 8l-8 7 3 3 8-8q8 1 7-8l-4 4-3-3 3-4z"
+  ],
+  "film": [
+    "Кино",
+    "M3 4h18v16H3zM7 4v16M17 4v16M3 9h4m10 0h4M3 15h4m10 0h4"
+  ],
+  "leaf": [
+    "Дача",
+    "M4 19Q1 5 21 3q0 20-17 16zM3 22 15 10"
+  ]
+};
+    for (const [key, [label, path]] of Object.entries(extraIcons)) {
+        labels[key] = label;
+        paths[key] = path;
+    }
+    const palette = {'Хвоя':'#126449','Океан':'#2068a1','Ирис':'#7148ab','Вишня':'#b0315b','Терракота':'#b54a23','Графит':'#44556b'};
+    const colors = Object.values(palette);
+    const colorOf = p => colors.includes(p.color) ? p.color : colors[0];
     const icon = key => '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + paths[key] + '"/></svg>';
-    const markers = new Map();
-    const shortcuts = new Map();
     const panel = L.DomUtil.create('div', 'places');
     L.DomEvent.disableClickPropagation(panel);
     L.DomEvent.disableScrollPropagation(panel);
-    const control = new L.Control({position: 'topright'});
+    const control = new L.Control({position:'topleft'});
     control.onAdd = () => panel;
     control.addTo(map);
     const bar = L.DomUtil.create('div', 'place-bar', panel);
     const menu = L.DomUtil.create('div', 'place-menu', panel);
     const editor = L.DomUtil.create('div', 'place-editor', panel);
     const pin = L.DomUtil.create('div', 'place-pin', map.getContainer());
+    const markers = new Map();
+    let places = [];
     let editing = null;
-
+    let visible = true;
+    let selectedIcon = 'star';
     function button(parent, label, html, action) {
         const el = L.DomUtil.create('button', '', parent);
         el.type = 'button';
@@ -810,66 +1089,232 @@ window.restoreMapCamera = function (state) {
         el.onclick = action;
         return el;
     }
-
-    function render(key, point) {
-        const marker = L.marker(point, {
-            title: names[key], alt: names[key], zIndexOffset: 1200,
-            icon: L.divIcon({className: 'place-symbol', html: icon(key), iconSize: [36,36], iconAnchor: [18,18]})
-        });
-        marker.on('click', () => edit(key));
-        markers.set(key, marker.addTo(map));
-        shortcuts.get(key).classList.add('saved');
-    }
-
+    function persist() { TverBus.writePlaces(JSON.stringify(places)); }
+    try {
+        const saved = TverBus.readPlaces();
+        if (saved) places = JSON.parse(saved);
+        else {
+            for (const key of ['home','work']) {
+                const old = TverBus.readPlace(key);
+                if (old) {
+                    const [lat,lng] = JSON.parse(old);
+                    places.push({id:key, name:labels[key], icon:key, lat, lng});
+                }
+            }
+        }
+        places = places.filter(p => p && Object.prototype.hasOwnProperty.call(labels,p.icon) && Number.isFinite(p.lat) && Number.isFinite(p.lng));
+    } catch (invalid) { places = []; }
     function close() {
-        if (editing && markers.has(editing)) markers.get(editing).addTo(map);
         editing = null;
+        editor.classList.remove('positioning');
         menu.hidden = editor.hidden = pin.hidden = true;
         bar.hidden = false;
     }
-
-    function edit(key) {
+    function focus(p) {
         close();
-        map.closePopup();
-        editing = key;
-        const old = markers.get(key);
-        if (old) {
-            old.remove();
-            map.setView(old.getLatLng(), Math.max(16, map.getZoom()));
-        }
-        pin.innerHTML = icon(key);
-        editor.firstChild.textContent = names[key] + ' · двигай карту';
-        bar.hidden = true;
-        editor.hidden = pin.hidden = false;
+        map.setView([p.lat,p.lng], Math.max(16,map.getZoom()));
     }
+    function draw() {
+        for (const marker of markers.values()) marker.remove();
+        markers.clear();
 
-    for (const key of Object.keys(names)) {
-        shortcuts.set(key, button(bar, names[key], icon(key), () => {
-            const marker = markers.get(key);
-            if (!marker) return edit(key);
-            close();
-            map.setView(marker.getLatLng(), Math.max(16, map.getZoom()));
-        }));
-        button(menu, 'Изменить метку «' + names[key] + '»', icon('edit') + names[key], () => edit(key));
-        const saved = TverBus.readPlace(key);
-        if (saved) {
-            try {
-                const [lat, lng] = JSON.parse(saved);
-                if (Number.isFinite(lat) && Number.isFinite(lng)) render(key, [lat, lng]);
-            } catch (invalid) {
-                // A damaged preference only affects this shortcut.
+        for (const p of places) {
+            if (!visible) break;
+            const marker = L.marker([p.lat,p.lng], {title:p.name, alt:p.name, zIndexOffset:1200,
+                icon:L.divIcon({className:'place-symbol', html:icon(p.icon), iconSize:[36,36], iconAnchor:[18,18]})}).addTo(map);
+            marker.getElement().style.backgroundColor = colorOf(p);
+            marker.on('click', () => { if (!editing) edit(p); });
+            markers.set(p.id,marker);
+
+        }
+        updateLabels();
+        drawBar();
+    }
+    function updateLabels() {
+        for (const p of places) {
+            const marker = markers.get(p.id);
+            if (!marker) continue;
+            if (map.getZoom() < 17) marker.unbindTooltip();
+            else if (!marker.getTooltip()) {
+                const label = document.createElement('span');
+                label.textContent = p.name;
+                marker.bindTooltip(label, {permanent:true, direction:'bottom', offset:[0,18], className:'place-caption'});
             }
         }
     }
-    button(bar, 'Изменить метки', icon('edit'), () => { menu.hidden = !menu.hidden; });
-    L.DomUtil.create('strong', '', editor);
-    button(editor, 'Сохранить метку', 'Сохранить', () => {
-        const point = map.getCenter();
-        TverBus.savePlace(editing, point.lat, point.lng);
-        render(editing, point);
-        close();
+    map.on('zoomend', updateLabels);
+    map.on('contextmenu', event => {
+        if (editing || event.originalEvent?.target !== map.getContainer()) return;
+        map.setView(event.latlng, map.getZoom(), {animate:false});
+        TverBus.placeFeedback();
+        edit(null);
     });
-    button(editor, 'Отменить перенос', 'Отмена', close);
-    map.on('click', () => { menu.hidden = true; });
+    function drawBar() {
+        bar.replaceChildren();
+        for (const p of places.slice(0,5)) {
+            const shortcut = button(bar,p.name,icon(p.icon),() => focus(p));
+            shortcut.style.setProperty('--swatch', colorOf(p));
+        }
+        button(bar,'Управление метками',icon('edit'),showMenu);
+    }
+    function startDrag(event, row, place) {
+        if (!event.isPrimary || event.button !== 0 || places.length < 2) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const handle = event.currentTarget;
+        const id = event.pointerId;
+        handle.setPointerCapture(id);
+        const from = places.indexOf(place);
+        const rows = Array.from(menu.querySelectorAll('.place-row'));
+        const height = row.getBoundingClientRect().height;
+        const start = event.clientY;
+        const initialScroll = menu.scrollTop;
+        let y = start;
+        let to = from;
+        let frame;
+        row.classList.add('dragging');
+
+        function update() {
+            const bounds = menu.getBoundingClientRect();
+            if (y < bounds.top + 30 && y < start) menu.scrollTop -= 5;
+            if (y > bounds.bottom - 30 && y > start) menu.scrollTop += 5;
+            const delta = y - start + menu.scrollTop - initialScroll;
+            const offset = Math.max(-from * height, Math.min((rows.length - 1 - from) * height, delta));
+            row.style.transform = 'translateY(' + offset + 'px)';
+            const target = from + Math.round(offset / height);
+            if (target !== to) {
+                to = target;
+                TverBus.placeFeedback();
+                rows.forEach((item, index) => {
+                    if (index === from) return;
+                    let shift = 0;
+                    if (index > from && index <= to) shift = -height;
+                    if (index < from && index >= to) shift = height;
+                    item.style.transform = 'translateY(' + shift + 'px)';
+                });
+            }
+        }
+        function tick() {
+            update();
+            frame = requestAnimationFrame(tick);
+        }
+        function finish(e) {
+            if (e.pointerId !== id) return;
+            cancelAnimationFrame(frame);
+            handle.onpointermove = handle.onpointerup = handle.onpointercancel = handle.onlostpointercapture = null;
+            if (e.type === 'pointerup') {
+                y = e.clientY;
+                update();
+            } else {
+                to = from;
+            }
+            row.classList.remove('dragging');
+            rows.forEach(item => item.style.transform = '');
+            if (from === to) return;
+            places.splice(from, 1);
+            places.splice(to, 0, place);
+            menu.insertBefore(row, to < from ? rows[to] : rows[to].nextSibling);
+            persist();
+            drawBar();
+        }
+        handle.onpointermove = e => { if (e.pointerId === id) y = e.clientY; };
+        handle.onpointerup = handle.onpointercancel = handle.onlostpointercapture = finish;
+        tick();
+    }
+
+    function showMenu() {
+        close();
+        menu.replaceChildren();
+        for (const p of places) {
+            const row = L.DomUtil.create('div','place-row',menu);
+            const go = button(row,p.name,'',() => focus(p));
+            go.innerHTML = icon(p.icon);
+            go.style.setProperty('--swatch', colorOf(p));
+            go.append(document.createTextNode(p.name));
+            button(row,'Изменить '+p.name,icon('edit'),() => edit(p));
+            const handle = button(row, 'Перетащить «' + p.name + '»', '<span></span>', null);
+            handle.className = 'place-grip';
+            handle.onpointerdown = event => startDrag(event, row, p);
+        }
+        button(menu,'Добавить метку','＋ Добавить метку',() => edit(null));
+        if (places.length) {
+            const action = visible ? 'Скрыть метки' : 'Показать метки';
+            button(menu, action, action, () => { visible = !visible; close(); draw(); });
+        }
+        button(menu,'Закрыть','Закрыть',close);
+        menu.hidden = false;
+    }
+    function edit(p) {
+        close();
+        map.closePopup();
+        editing = p || {id:Date.now().toString(36)+Math.random().toString(36).slice(2), name:'', icon:'star'};
+        selectedIcon = editing.icon;
+        if (p) {
+            markers.get(p.id)?.remove();
+            map.setView([p.lat,p.lng],Math.max(16,map.getZoom()));
+        }
+        editor.replaceChildren();
+        const title = L.DomUtil.create('strong','',editor);
+        title.textContent = p ? 'Изменить метку' : 'Новая метка';
+        const name = L.DomUtil.create('input','',editor);
+        name.placeholder = 'Название';
+        name.maxLength = 32;
+        name.value = editing.name;
+        const icons = L.DomUtil.create('div','place-icons',editor);
+        for (const key of Object.keys(labels)) {
+            const choice = button(icons,labels[key],icon(key),() => {
+                selectedIcon = key;
+                for (const child of icons.children) child.classList.toggle('chosen',child === choice);
+                pin.innerHTML = icon(key);
+            });
+            choice.classList.toggle('chosen',key === selectedIcon);
+        }
+        let color = colorOf(editing);
+        const swatches = L.DomUtil.create('div','place-colors',editor);
+        for (const [label, value] of Object.entries(palette)) {
+            const swatch = button(swatches, label, '', () => {
+                color = value;
+                for (const item of swatches.children) item.setAttribute('aria-pressed', String(item === swatch));
+            });
+            swatch.style.setProperty('--swatch',value);
+            swatch.setAttribute('aria-pressed', String(color === value));
+        }
+        button(editor,'Выбрать точку','Выбрать точку',() => {
+            name.blur();
+            editor.classList.add('positioning');
+            editor.scrollTop = 0;
+            pin.style.setProperty('--pin',color);
+            pin.hidden = false;
+        });
+        L.DomUtil.create('small','',editor).textContent = 'Подвинь карту под указатель';
+        pin.innerHTML = icon(selectedIcon);
+        button(editor,'Сохранить','Сохранить',() => {
+            const point = map.getCenter();
+            const updated = {...editing, color, name:name.value.trim() || labels[selectedIcon], icon:selectedIcon, lat:point.lat, lng:point.lng};
+            const index = places.findIndex(item => item.id === updated.id);
+
+            if (index < 0) places.push(updated);
+            else places[index] = updated;
+            persist();
+            visible = true;
+            TverBus.placeFeedback();
+            close();
+            draw();
+        });
+        button(editor,'Назад','Назад',() => {
+            editor.classList.remove('positioning');
+            pin.hidden = true;
+        });
+        if (p) button(editor,'Удалить','Удалить',() => {
+            places = places.filter(item => item.id !== p.id);
+            persist();
+            close();
+            draw();
+        });
+        button(editor,'Отмена','Отмена',() => { close(); draw(); });
+        bar.hidden = true;
+        editor.hidden = false;
+    }
     close();
+    draw();
 })();
