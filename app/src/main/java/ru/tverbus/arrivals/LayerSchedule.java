@@ -33,6 +33,7 @@ final class LayerSchedule {
 
     LayerSchedule(TransitNetwork city, long platform, Timetable table, Instant now) {
         for (Route route : city.routes(platform)) {
+            if (route.id() < 0) continue;
             plans.computeIfAbsent(route.number(), key -> new EnumMap<>(Source.class))
                     .computeIfAbsent(Source.VOLGA, key -> table.arrivals(city, platform, route.number(), now));
         }
@@ -40,7 +41,7 @@ final class LayerSchedule {
 
     void put(String number, Source source, Result saved) {
         if (source == Source.VOLGA || saved.times().isEmpty()) return;
-        plans.computeIfAbsent(number, key -> new EnumMap<>(Source.class)).put(source, saved);
+        plans.computeIfAbsent(Arrivals.routeNumber(number), key -> new EnumMap<>(Source.class)).put(source, saved);
     }
 
     Map<Source, Result> forRoute(String number) {

@@ -20,6 +20,7 @@ final class Favorites {
     }
 
     record Entry(String label, Stop stop, String route) {
+        Entry { route = Arrivals.routeNumber(route); }
         boolean matches(Stop other, String number) {
             return stop.id() == other.id() && route.equals(number);
         }
@@ -34,7 +35,7 @@ final class Favorites {
                 if (item == null) continue;
                 try {
                     Stop stop = new Stop(item.getLong("id"), item.getString("stop"), item.optString("address"),
-                            item.getDouble("lat"), item.getDouble("lng"));
+                            item.getDouble("lat"), item.getDouble("lng"), item.optString("yandexId", null));
                     entries.add(new Entry(item.getString("label"), stop, item.getString("route")));
                 } catch (JSONException invalidEntry) {
                     // Keep the other saved trips available.
@@ -72,7 +73,7 @@ final class Favorites {
                 Stop stop = entry.stop();
                 data.put(new JSONObject().put("label", entry.label()).put("route", entry.route())
                         .put("id", stop.id()).put("stop", stop.name()).put("address", stop.address())
-                        .put("lat", stop.lat()).put("lng", stop.lng()));
+                        .put("yandexId", stop.yandexId()).put("lat", stop.lat()).put("lng", stop.lng()));
             }
         } catch (JSONException invalidEntry) {
             throw new IllegalStateException("Invalid saved trip", invalidEntry);

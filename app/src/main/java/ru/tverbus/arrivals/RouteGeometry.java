@@ -31,6 +31,7 @@ final class RouteGeometry {
         List<Route> unmatched = new ArrayList<>();
         List<List<Coordinate>> operatorPaths = new ArrayList<>();
         for (Route route : operatorRoutes) {
+            if (route.id() < 0) continue;
             if (!Arrivals.sameName(number, route.number()) || route.stops().size() < 2) continue;
             YandexBranch branch = match(route, line.branches());
             if (branch == null) {

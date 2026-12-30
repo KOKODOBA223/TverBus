@@ -25,6 +25,9 @@ import ru.tverbus.arrivals.Arrivals.Stop;
 final class TransitNetwork {
     private final String linesJson;
 
+    private final Set<Long> operatorPlatforms = new LinkedHashSet<>();
+    private final Map<Long, String> alternateNames = new HashMap<>();
+    private final Map<Long, Coordinate> yandexPoints = new HashMap<>();
     private final Set<Long> cityPlatforms = new LinkedHashSet<>();
     private final Map<Long, Stop> stops = new LinkedHashMap<>();
     private final Map<Long, List<Route>> byStop = new LinkedHashMap<>();
@@ -45,15 +48,33 @@ final class TransitNetwork {
         for (int i = 0; i < platforms.length(); i++) {
             JSONArray row = platforms.getJSONArray(i);
             Stop stop = new Stop(row.getLong(0), row.getString(1), row.getString(2),
-                    row.getDouble(3), row.getDouble(4));
+                    row.getDouble(3), row.getDouble(4), row.optString(5, null));
+            if (stop.hasVolga()) operatorPlatforms.add(stop.id());
+            if (!row.optString(6).isEmpty()) alternateNames.put(stop.id(), row.getString(6));
+            if (row.length() >= 9) yandexPoints.put(stop.id(), new Coordinate(row.getDouble(7), row.getDouble(8)));
             stops.put(stop.id(), stop);
         }
         JSONArray lines = new JSONArray();
-        JSONArray variants = network.getJSONArray("routes");
+        // Volga route IDs are positive. Negative IDs are local Yandex variants only.
+        indexRoutes(network.getJSONArray("routes"), lines);
+        operatorPlatforms.retainAll(byStop.keySet());
+        JSONArray yandexRoutes = network.optJSONArray("yandexRoutes");
+        if (yandexRoutes != null) indexRoutes(yandexRoutes, lines);
+        JSONArray city = network.getJSONArray("city");
+        for (int i = 0; i < city.length(); i++) {
+            long id = city.getLong(i);
+            if (byStop.containsKey(id)) cityPlatforms.add(id);
+        }
+        if (cityPlatforms.isEmpty()) throw new JSONException("Missing city platforms");
+        linesJson = lines.toString();
+        if (stops.isEmpty() || byStop.isEmpty()) throw new JSONException("Empty transit network");
+    }
+
+    private void indexRoutes(JSONArray variants, JSONArray lines) throws JSONException {
         for (int i = 0; i < variants.length(); i++) {
             JSONArray row = variants.getJSONArray(i);
             JSONArray ids = row.getJSONArray(3);
-            lines.put(ids);
+            if (ids.length() > 1) lines.put(ids);
             List<Coordinate> points = new ArrayList<>();
             Set<Long> platformsOnRoute = new LinkedHashSet<>();
             for (int j = 0; j < ids.length(); j++) {
@@ -70,20 +91,28 @@ final class TransitNetwork {
                 byStop.computeIfAbsent(id, key -> new ArrayList<>()).add(route);
             }
         }
-        JSONArray city = network.getJSONArray("city");
-        for (int i = 0; i < city.length(); i++) {
-            long id = city.getLong(i);
-            if (byStop.containsKey(id)) cityPlatforms.add(id);
+    }
+
+    String alternateName(long id) { return alternateNames.getOrDefault(id, ""); }
+    Coordinate yandexPoint(long id) { return yandexPoints.get(id); }
+
+    List<Route> mergeRoutes(long id, List<Route> live) {
+        List<Route> result = new ArrayList<>(live);
+        Set<Long> known = new LinkedHashSet<>();
+        for (Route route : live) known.add(route.id());
+        for (Route route : routes(id)) {
+            if (known.add(route.id())) result.add(route);
         }
-        if (cityPlatforms.isEmpty()) throw new JSONException("Missing city platforms");
-        linesJson = lines.toString();
-        if (stops.isEmpty() || byStop.isEmpty()) throw new JSONException("Empty transit network");
+        return result;
     }
 
     String linesJson() { return linesJson; }
     List<Stop> stops() { return new ArrayList<>(stops.values()); }
     Set<Long> downloadStops(boolean regional) {
-        return Collections.unmodifiableSet(regional ? byStop.keySet() : cityPlatforms);
+        if (regional) return Collections.unmodifiableSet(operatorPlatforms);
+        Set<Long> local = new LinkedHashSet<>(cityPlatforms);
+        local.retainAll(operatorPlatforms);
+        return local;
     }
     boolean inCity(long id) { return cityPlatforms.contains(id); }
     int routeCount() { return byNumber.size(); }

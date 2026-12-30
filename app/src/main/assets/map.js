@@ -41,7 +41,9 @@ const vehicleLayers = new Map([
     ['BUSTIME', {color: '#117746', label: 'Bustime', layer: L.layerGroup().addTo(map), markers: []}]
 ]);
 let active;
-function highlightStop(marker) {
+let activePlatformId;
+function highlightStop(marker, id) {
+    activePlatformId = id;
     if (marker === active) return;
     if (active) {
         active.getElement()?.classList.remove('stop-marker--selected');
@@ -61,6 +63,7 @@ let openBusPopup;
 let arrivalFocus;
 let showApproaching = true;
 function refreshBusIndicators() {
+    if (!mapEnabled || document.hidden) return;
     for (const entry of vehicleLayers.values()) {
         for (const bus of entry.markers) {
             const age = bus.fixTime ? Math.max(0, (Date.now() - bus.fixTime) / 1000) : null;
@@ -72,20 +75,21 @@ function refreshBusIndicators() {
             if (arrivalFocus && (!arrivalFocus.number || arrivalFocus.number === bus.number)
                     && Number.isFinite(bus.bearing)) {
                 const track = bus.variant ? trackFor(bus.number, bus.variant) : nearbyTrack(bus);
+                const focus = active?.points.get(activePlatformId)?.yandex || arrivalFocus.point;
                 const servesPlatform = track && track.stopPoints.some(point => {
-                    const distance = meters(point, arrivalFocus.point);
+                    const distance = meters(point, focus);
                     if (distance > 35) return false;
-                    for (const marker of stopMarkers.values()) {
-                        const other = marker.operatorPoint;
-                        const location = [other.lat, other.lng];
-                        if (meters(location, arrivalFocus.point) > 3 && meters(point, location) + 3 < distance) return false;
+                    for (const candidate of nearbyStops(point)) {
+                        if (!candidate.yandex) continue;
+                        const location = candidate.point;
+                        if (meters(location, focus) > 3 && meters(point, location) + 3 < distance) return false;
                     }
                     return true;
                 });
                 const matches = [];
                 for (const path of servesPlatform ? track.segments : []) {
                     const position = projectOnLine(bus.target, path);
-                    const stop = projectOnLine(arrivalFocus.point, path);
+                    const stop = projectOnLine(focus, path);
                     if (position && stop && position.distance <= 25 && stop.distance <= 25
                             && Math.abs(turnAngle(position.bearing, bus.bearing)) < 50) {
                         const remaining = stop.traveled - position.traveled;
@@ -118,7 +122,36 @@ window.setArrivalFocus = function (lat, lng, number) {
     arrivalFocus = Number.isFinite(lat) ? {point: [lat, lng], number} : undefined;
     refreshBusIndicators();
 };
-setInterval(refreshBusIndicators, 5000);
+let indicatorTimer;
+let mapEnabled = true;
+let cameraMoving = false;
+let lastBusFrame = -Infinity;
+map.on('movestart', () => { cameraMoving = true; });
+map.on('moveend', () => { cameraMoving = false; });
+
+function syncRendering() {
+    clearInterval(indicatorTimer);
+    if (!mapEnabled || document.hidden) {
+        cancelAnimationFrame(animationFrame);
+        cancelAnimationFrame(indicatorFrame);
+        animationFrame = indicatorFrame = 0;
+        return;
+    }
+    indicatorTimer = setInterval(refreshBusIndicators, 5000);
+    if (movingBuses.size && !animationFrame) animationFrame = requestAnimationFrame(advanceBuses);
+    scheduleIndicators();
+}
+
+window.setMapEnabled = enabled => {
+    mapEnabled = enabled;
+    if (!enabled) {
+        vehicleTracks.clear();
+        requestedVehicleTracks.clear();
+        projections = new WeakMap();
+    }
+    syncRendering();
+};
+document.addEventListener('visibilitychange', syncRendering);
 let saveCameraTimer;
 map.on('moveend', () => {
     clearTimeout(saveCameraTimer);
@@ -184,14 +217,32 @@ function drawProgress(track, bus) {
         ? [best.point, ...path.slice(best.index + 1)] : path);
     drawLine(vehicleRoute, ahead, track.approximate, 'vehicleRoute', color);
     L.polyline([...best.path.slice(0, best.index + 1), best.point],
-        {pane:'vehicleRoute', color, weight:5, opacity:0.36, interactive:false}).addTo(vehicleRoute);
+        {pane:'vehicleRoute', smoothFactor: routeTolerance(), color, weight:5, opacity:0.36, interactive:false}).addTo(vehicleRoute);
     return ahead;
 }
+
+// Leaflet simplifies in screen pixels after projection, leaving GPS paths untouched.
+function routeTolerance() {
+    const zoom = map.getZoom();
+    return zoom <= 12 ? 2.5 : zoom <= 14 ? 1.5 : zoom <= 16 ? 0.75 : 0;
+}
+
+map.on('zoomend', () => {
+    const tolerance = routeTolerance();
+    for (const group of [routeLine, vehicleRoute, favoriteLines, transitDiagram]) {
+        group.eachLayer(line => {
+            if (line.options.smoothFactor !== tolerance) {
+                line.options.smoothFactor = tolerance;
+                line.redraw();
+            }
+        });
+    }
+});
 
 function drawLine(group, segments, approximate, pane, color) {
     group.clearLayers();
     if (!segments.length) return;
-    const style = {pane, interactive: false, smoothFactor: 0};
+    const style = {pane, interactive: false, smoothFactor: routeTolerance()};
     {
         L.polyline(segments, {...style, color: darkMap ? '#131d17' : '#fff', weight: 9, opacity: approximate ? 0.45 : 0.95})
             .addTo(group);
@@ -257,7 +308,10 @@ function drawBusPreview() {
 window.setVehicleRoute = function (row) {
     const [track] = parseTracks([row]);
     requestedVehicleTracks.delete(track.variant);
+    if (!mapEnabled) return;
+    vehicleTracks.delete(track.variant);
     vehicleTracks.set(track.variant, track);
+    if (vehicleTracks.size > 24) vehicleTracks.delete(vehicleTracks.keys().next().value);
     drawBusPreview();
 };
 
@@ -275,31 +329,90 @@ window.setCitySearchStops = function(ids, fit) {
     }
 };
 
-function filterStops(points) {
-    let visible;
-    if (Array.isArray(points)) {
-        visible = new Set(active ? [active] : []);
-        for (const point of points) {
-            let nearest;
-            let limit = 65;
-            for (const marker of stopMarkers.values()) {
-                const position = marker.operatorPoint;
-                const distance = meters(point, [position.lat, position.lng]);
-                if (distance < limit) {
-                    limit = distance;
-                    nearest = marker;
-                }
-            }
-            if (nearest) visible.add(nearest);
+// A 0.002 degree cell is at least 110 m wide around Tver. A 3x3
+// neighbourhood covers both the 65 m route and 35 m direction checks.
+const stopGrid = new Map();
+const platforms = [];
+const mountedStops = new Set();
+let routeCache = new WeakMap();
+let routeStops;
+let bufferedArea;
+let viewportFrame = 0;
+
+function indexPoint(marker, point, yandex, order) {
+    const key = Math.floor(point[0] * 500) * 200000 + Math.floor(point[1] * 500);
+    if (!stopGrid.has(key)) stopGrid.set(key, []);
+    stopGrid.get(key).push({marker, point, yandex, order});
+}
+
+function* nearbyStops(point) {
+    const lat = Math.floor(point[0] * 500), lng = Math.floor(point[1] * 500);
+    for (let y = lat - 1; y <= lat + 1; y++) {
+        for (let x = lng - 1; x <= lng + 1; x++) {
+            const bucket = stopGrid.get(y * 200000 + x);
+            if (bucket) yield* bucket;
         }
     }
-    for (const [id, marker] of stopMarkers) {
-        const show = visible ? visible.has(marker) : !citySearchStops || citySearchStops.has(id);
-        if (show && !stops.hasLayer(marker)) stops.addLayer(marker);
-        if (!show && stops.hasLayer(marker)) stops.removeLayer(marker);
+}
+
+function matchStops(points) {
+    const result = new Set();
+    for (const point of points) {
+        let nearest, limit = 65;
+        for (const candidate of nearbyStops(point)) {
+            const distance = meters(point, candidate.point);
+            if (distance < limit || (distance === limit && nearest && candidate.order < nearest.order)) {
+                limit = distance;
+                nearest = candidate;
+            }
+        }
+        if (nearest) result.add(nearest.marker);
     }
+    return result;
+}
+
+function filterStops(points) {
+    routeStops = undefined;
+    if (Array.isArray(points)) {
+        if (!routeCache.has(points)) routeCache.set(points, matchStops(points));
+        routeStops = routeCache.get(points);
+    }
+    updateStopViewport(true);
     if (!transitOnline) showStopNames();
 }
+
+function updateStopViewport(force) {
+    const bounds = map.getBounds();
+    if (!force && bufferedArea && bufferedArea.contains(bounds.pad(0.08))) return;
+    bufferedArea = bounds.pad(0.22);
+    for (const marker of platforms) {
+        let show = bufferedArea.contains(marker.getLatLng());
+        if (show && routeStops) show = marker === active || routeStops.has(marker);
+        else if (show && citySearchStops) {
+            show = false;
+            for (const id of marker.points.keys()) {
+                if (citySearchStops.has(id)) { show = true; break; }
+            }
+        }
+        if (show === mountedStops.has(marker)) continue;
+        if (show) {
+            mountedStops.add(marker);
+            stops.addLayer(marker);
+            if (marker === active) marker.getElement()?.classList.add('stop-marker--selected');
+        } else {
+            mountedStops.delete(marker);
+            stops.removeLayer(marker);
+        }
+    }
+}
+
+map.on('move', () => {
+    if (!viewportFrame && platforms.length) viewportFrame = requestAnimationFrame(() => {
+        viewportFrame = 0;
+        updateStopViewport(false);
+    });
+});
+map.on('moveend', () => updateStopViewport(true));
 
 // The offline schematic uses ordered public platforms only. No map tiles are prefetched.
 const transitDiagram = L.layerGroup();
@@ -337,7 +450,7 @@ function drawOfflineNetwork() {
         }
     }
     L.polyline(sections, {pane: 'overlayPane', interactive: false, color: darkMap ? '#7ca39a' : '#71968e',
-        opacity: 0.6, weight: 2, smoothFactor: 0}).addTo(transitDiagram);
+        opacity: 0.6, weight: 2, smoothFactor: routeTolerance()}).addTo(transitDiagram);
     showStopNames();
 }
 
@@ -346,9 +459,9 @@ function showStopNames() {
     if (transitOnline || map.getZoom() < 14) return;
     const grid = new Set();
     const area = map.getBounds();
-    for (const marker of stopMarkers.values()) {
+    for (const marker of mountedStops) {
         const point = marker.getLatLng();
-        if (!stops.hasLayer(marker) || !area.contains(point)) continue;
+        if (!area.contains(point)) continue;
         const pixel = map.latLngToContainerPoint(point);
         const key = Math.floor(pixel.x / 145) + '/' + Math.floor(pixel.y / 56);
         if (grid.has(key)) continue;
@@ -365,29 +478,66 @@ window.focusPlatform = function (id) {
     const marker = stopMarkers.get(id);
     if (!marker) return;
     map.setView(marker.getLatLng(), Math.max(map.getZoom(), 16));
-    highlightStop(marker);
+    highlightStop(marker, id);
 };
 
 window.setStops = function (rows, paths = []) {
     offlinePaths = paths;
     stops.clearLayers();
     stopMarkers.clear();
+    platforms.length = 0;
+    mountedStops.clear();
+    stopGrid.clear();
+    routeCache = new WeakMap();
+    routeStops = bufferedArea = undefined;
     active = undefined;
-    rows.forEach(([id, lat, lng, name]) => {
-        const label = document.createElement('span');
-        label.textContent = name;
-        // Use platform geometry for the map and operator geometry for route matching.
-        const position = platformCoordinates[id] || [lat, lng];
-        const marker = L.marker(position, {pane: 'stops', icon: stopIcon, title: name, alt: name, keyboard: true});
-        marker.operatorPoint = L.latLng(lat, lng);
-        marker.bindTooltip(label, {direction: 'top'});
-        marker.on('click', () => {
-            highlightStop(marker);
-            TverBus.selectStop(id);
-        });
+    const groups = new Map();
+    for (const group of sharedPlatforms) {
+        for (const [id] of group.slice(1)) groups.set(id, group);
+    }
+    const shared = new Map();
+    rows.forEach(([id, lat, lng, name, yLat, yLng]) => {
+        const group = groups.get(id);
+        let marker = shared.get(group);
+        if (!marker) {
+            const position = group ? group[0] : platformCoordinates[id] || [lat, lng];
+            marker = L.marker(position, {pane: 'stops', icon: stopIcon, title: name, alt: name, keyboard: true});
+            marker.points = new Map();
+            const label = document.createElement('span');
+            label.textContent = name;
+            marker.bindTooltip(label, {direction: 'top'});
+            marker.on('click', () => {
+                const choose = key => {
+                    map.closePopup();
+                    highlightStop(marker, key);
+                    TverBus.selectStop(key);
+                };
+                if (marker.points.size === 1) return choose(id);
+                const options = group.slice(1).filter(([key]) => marker.points.has(key)
+                        && (!citySearchStops || citySearchStops.has(key)));
+                if (options.length === 1) return choose(options[0][0]);
+                const panel = document.createElement('div');
+                panel.className = 'platform-options';
+                panel.textContent = name;
+                for (const [key, caption] of options.length ? options : group.slice(1).filter(([key]) => marker.points.has(key))) {
+                    const button = document.createElement('button');
+                    button.textContent = caption;
+                    button.onclick = () => choose(key);
+                    panel.append(button);
+                }
+                L.popup().setLatLng(position).setContent(panel).openOn(map);
+            });
+            if (group) shared.set(group, marker);
+            platforms.push(marker);
+        }
+        marker.points.set(id, {operator: [lat, lng], yandex: Number.isFinite(yLat) ? [yLat, yLng] : [lat, lng]});
+        const position = marker.points.get(id);
+        indexPoint(marker, position.yandex, true, stopMarkers.size);
+        if (position.yandex[0] !== lat || position.yandex[1] !== lng) {
+            indexPoint(marker, position.operator, false, stopMarkers.size);
+        }
         catalogBounds.extend([lat, lng]);
         stopMarkers.set(id, marker);
-        stops.addLayer(marker);
     });
     map.setMinZoom(8);
     // Expanding the permissible area for an explicit regional search must never reframe the city.
@@ -421,7 +571,7 @@ window.resizeMap = function () {
 window.setRouteLine = function (segments, approximate, stopId, number, visible, tracks = [], stopPoints = null) {
     selectedRoute = {segments, approximate, number, visible, tracks: parseTracks(tracks), stopPoints};
     drawLine(routeLine, visible ? segments : [], approximate, 'routeLine', darkMap ? '#67dcc0' : '#097d76');
-    highlightStop(stopMarkers.get(stopId));
+    highlightStop(stopMarkers.get(stopId), stopId);
     drawBusPreview();
 };
 
@@ -436,7 +586,7 @@ window.setFavoriteRoutes = function (routes) {
     routes.forEach(([number, lat, lng, segments, approximate], index) => {
         const color = favoriteColors[index % favoriteColors.length];
         if (segments.length) {
-            const style = {pane: 'favoriteLines', interactive: false, smoothFactor: 0};
+            const style = {pane: 'favoriteLines', interactive: false, smoothFactor: routeTolerance()};
             if (!approximate) {
                 L.polyline(segments, {...style, color: darkMap ? '#131d17' : '#fff', weight: 8, opacity: 0.85})
                     .addTo(favoriteLines);
@@ -458,10 +608,7 @@ window.setFavoriteRoutes = function (routes) {
             labelsByStop.set(key, labels);
         }
         const badge = document.createElement('span');
-        const digits = document.createElement('span');
-    digits.className = 'bus-number';
-    digits.textContent = number;
-    badge.append(digits);
+        badge.textContent = number;
         badge.style.backgroundColor = color;
         labels.append(badge);
     });
@@ -475,7 +622,7 @@ function extendBounds(bounds, layer) {
 
 function addVehicleBounds(bounds) {
     for (const entry of vehicleLayers.values()) {
-        entry.markers.forEach(bus => bounds.extend(bus.marker.getLatLng()));
+        entry.markers.forEach(bus => bounds.extend(bus.deferredPoint || bus.marker.getLatLng()));
     }
 }
 
@@ -499,6 +646,41 @@ function compatibleBuses(a, b) {
     return distance <= 38 && Math.abs(turnAngle(a.bearing, b.bearing)) <= 40;
 }
 
+// At Tver latitudes a 0.001° cell spans over 55 m on both axes.
+// Compare each nearby pair once, retaining source order and ambiguous matches.
+function matchVehicles(eligible) {
+    const grid = new Map(), matches = new Map();
+    function record(bus, other) {
+        const choices = matches.get(bus);
+        choices.set(other.source, choices.has(other.source) ? null : other);
+    }
+    for (const bus of eligible) {
+        matches.set(bus, new Map());
+        const y = Math.floor(bus.target[0] * 1000), x = Math.floor(bus.target[1] * 1000);
+        const key = y * 400000 + x;
+        const nearby = [];
+        for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+                const bucket = grid.get(key + dy * 400000 + dx);
+                if (!bucket) continue;
+                for (const other of bucket) {
+                    if (compatibleBuses(bus, other)) nearby.push(other);
+                }
+            }
+        }
+        // Layer iteration order determines the order of colours in the gradient.
+        if (nearby.length > 1) nearby.sort((a, b) => a.matchOrder - b.matchOrder);
+        for (const other of nearby) {
+            record(bus, other);
+            record(other, bus);
+        }
+        bus.matchOrder = matches.size;
+        if (!grid.has(key)) grid.set(key, []);
+        grid.get(key).push(bus);
+    }
+    return matches;
+}
+
 function mergeVehicleMarkers() {
     const now = Date.now();
     const routes = new Map();
@@ -512,16 +694,7 @@ function mergeVehicleMarkers() {
     }
     for (const buses of routes.values()) {
         const eligible = buses.filter(bus => bus.sameSide && now - bus.observedAt < 60000);
-        const matches = new Map();
-        for (const bus of eligible) {
-            const candidates = new Map();
-            for (const other of eligible) {
-                if (!compatibleBuses(bus, other)) continue;
-                // Two nearby candidates from one layer make this match ambiguous.
-                candidates.set(other.source, candidates.has(other.source) ? null : other);
-            }
-            matches.set(bus, candidates);
-        }
+        const matches = matchVehicles(eligible);
         const used = new Set();
         for (const bus of buses) {
             if (used.has(bus)) continue;
@@ -540,10 +713,17 @@ function mergeVehicleMarkers() {
                 item.merged = item !== primary;
                 const element = item.marker.getElement();
                 if (element) {
-                    element.style.visibility = item.sameSide && !item.merged ? '' : 'hidden';
-                    element.title = labels + ' · автобус № ' + item.number;
+                    const visibility = item.sameSide && !item.merged ? '' : 'hidden';
+                    if (!visibility && item.deferredPoint) {
+                        item.marker.setLatLng(item.deferredPoint);
+                        item.deferredPoint = null;
+                    }
+                    if (element.style.visibility !== visibility) element.style.visibility = visibility;
+                    const title = labels + ' · автобус № ' + item.number;
+                    if (element.title !== title) element.title = title;
                 }
             }
+            if (primary.palette === labels) continue;
             primary.providers = labels;
             if (primary.provider) primary.provider.textContent = labels;
             const stops = colors.length === 3
@@ -571,15 +751,34 @@ function mergeVehicleMarkers() {
 }
 
 function spreadVehicleMarkers() {
-    const groups = [];
+    const groups = [], cells = new Map();
     for (const [source, entry] of vehicleLayers) {
         for (const bus of entry.markers) {
             if (bus.merged || !bus.sameSide) continue;
             const point = map.latLngToLayerPoint(bus.marker.getLatLng());
-            let group = groups.find(items => items[0].point.distanceTo(point) < 17
-                && items.every(item => item.source !== source || item.number !== bus.number));
+            const x = Math.floor(point.x / 17), y = Math.floor(point.y / 17);
+            let group, best = groups.length;
+            for (let dy = -1; dy <= 1; dy++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                    const bucket = cells.get((y + dy) * 16777216 + x + dx);
+                    if (!bucket) continue;
+                    for (const index of bucket) {
+                        if (index >= best) break;
+                        const items = groups[index];
+                        if (items[0].point.distanceTo(point) < 17 &&
+                                items.every(item => item.source !== source || item.number !== bus.number)) {
+                            group = items;
+                            best = index;
+                            break;
+                        }
+                    }
+                }
+            }
             if (!group) {
                 group = [];
+                const key = y * 16777216 + x;
+                if (!cells.has(key)) cells.set(key, []);
+                cells.get(key).push(groups.length);
                 groups.push(group);
             }
             group.push({source, number: bus.number, point, badge: bus.badge});
@@ -588,7 +787,8 @@ function spreadVehicleMarkers() {
     for (const group of groups) {
         group.forEach((bus, index) => {
             const offset = (index - (group.length - 1) / 2) * 26;
-            bus.badge.style.transform = 'translateX(' + offset + 'px)';
+            const transform = 'translateX(' + offset + 'px)';
+            if (bus.badge.style.transform !== transform) bus.badge.style.transform = transform;
         });
     }
 }
@@ -630,7 +830,19 @@ function between(a, b, ratio) {
     return [a[0] + (b[0] - a[0]) * ratio, a[1] + (b[1] - a[1]) * ratio];
 }
 
+// Coordinates and paths are replaced on update. Weak keys release old samples.
+let projections = new WeakMap();
 function projectOnLine(point, path) {
+    let hits = projections.get(point);
+    if (!hits) {
+        hits = new WeakMap();
+        projections.set(point, hits);
+    }
+    if (!hits.has(path)) hits.set(path, calculateProjection(point, path));
+    return hits.get(path);
+}
+
+function calculateProjection(point, path) {
     let best;
     let traveled = 0;
     const eastScale = Math.cos(point[0] * Math.PI / 180);
@@ -705,12 +917,24 @@ function updateHeading(bus, bearing) {
 }
 
 function placeBus(bus, point) {
+    if ((bus.merged || bus.sameSide === false) && openBusPopup?.bus !== bus) {
+        bus.deferredPoint = point;
+        return;
+    }
+    bus.deferredPoint = null;
     bus.marker.setLatLng(point);
     if (openBusPopup && openBusPopup.bus === bus) openBusPopup.setLatLng(point);
 }
 
 function advanceBuses(now) {
     animationFrame = 0;
+    if (!mapEnabled || document.hidden) return;
+    const interval = 1000 / (cameraMoving ? 60 : 30);
+    if (now - lastBusFrame < interval - 1) {
+        if (movingBuses.size) animationFrame = requestAnimationFrame(advanceBuses);
+        return;
+    }
+    lastBusFrame = now;
     for (const bus of movingBuses) {
         const movement = bus.movement;
         const progress = Math.min(1, (now - movement.started) / movement.duration);
@@ -718,9 +942,11 @@ function advanceBuses(now) {
             placeBus(bus, bus.target);
             if (openBusPopup?.bus === bus) drawBusPreview();
             movingBuses.delete(bus);
+            bus.movement = null;
             continue;
         }
-        const distance = movement.total * Math.max(0, progress);
+        const t = Math.max(0, progress);
+        const distance = movement.total * (movement.ease ? t * t * (3 - 2 * t) : t);
         while (movement.leg < movement.lengths.length - 1 && movement.lengths[movement.leg] < distance) {
             movement.leg++;
         }
@@ -733,7 +959,7 @@ function advanceBuses(now) {
     else spreadVehicleMarkers();
 }
 
-function updateBus(bus, sample, now) {
+function updateBus(bus, sample, now, viewport) {
     const variantChanged = bus.variant !== sample.variant;
     bus.variant = sample.variant;
     bus.direction = sample.direction;
@@ -741,7 +967,6 @@ function updateBus(bus, sample, now) {
         if (variantChanged && openBusPopup && openBusPopup.bus === bus) drawBusPreview();
         return;
     }
-    const sameTarget = meters(bus.target, sample.target) < 0.5;
     bus.fixTime = sample.fixTime;
     const movement = meters(bus.target, sample.target);
     if (movement >= 18 && movement <= 350 && !variantChanged) {
@@ -755,12 +980,20 @@ function updateBus(bus, sample, now) {
     }
     updateHeading(bus, bus.bearing);
     if (variantChanged && openBusPopup && openBusPopup.bus === bus) drawBusPreview();
-    if (sameTarget) return;
+    if (movement < 0.5) return;
     bus.target = sample.target;
     const shown = bus.marker.getLatLng();
-    const origin = [shown.lat, shown.lng];
+    const origin = bus.deferredPoint || [shown.lat, shown.lng];
     const direct = meters(origin, bus.target);
-    if (reduceMotion.matches || direct < 2 || direct > 850 || (variantChanged && direct > 150)) {
+    const offscreen = openBusPopup?.bus !== bus && viewport &&
+            !viewport.intersects(L.latLngBounds(origin, bus.target));
+    const discontinuity = direct > 850 || (variantChanged && direct > 150);
+    if (offscreen || !mapEnabled || document.hidden || reduceMotion.matches || direct < 2 || discontinuity) {
+        bus.movement = null;
+        // A discontinuity is a correction, not a journey across the city.
+        if (discontinuity && !offscreen && mapEnabled && !document.hidden && !reduceMotion.matches && !bus.merged) {
+            bus.badge.animate([{opacity: 0}, {opacity: 1}], {duration: 320});
+        }
         movingBuses.delete(bus);
         placeBus(bus, bus.target);
         if (openBusPopup?.bus === bus) drawBusPreview();
@@ -772,7 +1005,8 @@ function updateBus(bus, sample, now) {
         total += meters(points[i], point);
         return total;
     });
-    bus.movement = {points, lengths, total, leg: 0, started: now, duration: Math.max(650, Math.min(3500, total * 35))};
+    bus.movement = {points, lengths, total, leg: 0, started: now, ease: direct > 100,
+        duration: Math.max(650, Math.min(5500, total * 35))};
     movingBuses.add(bus);
     if (!animationFrame) animationFrame = requestAnimationFrame(advanceBuses);
 }
@@ -780,7 +1014,11 @@ function updateBus(bus, sample, now) {
 function createBus(entry, source, sample) {
     const {number, target, bearing} = sample;
     const badge = document.createElement('span');
-    badge.textContent = number;
+    const digits = document.createElement('span');
+    digits.className = 'bus-number';
+    digits.textContent = number;
+    badge.append(digits);
+    const width = Math.min(120, Math.max(28, 12 + number.length * 8));
     badge.className = 'bus-mark bus-mark--' + source.toLowerCase();
     const heading = document.createElement('span');
     heading.className = 'bus-heading';
@@ -788,7 +1026,7 @@ function createBus(entry, source, sample) {
     badge.append(heading);
     const label = entry.label + ' · автобус № ' + number;
     const marker = L.marker(target, {
-        icon: L.divIcon({html: badge, className: 'bus-marker', iconSize: [28, 24], iconAnchor: [14, 12]}),
+        icon: L.divIcon({html: badge, className: 'bus-marker', iconSize: [width, 24], iconAnchor: [width / 2, 12]}),
         title: label,
         alt: label,
         keyboard: true
@@ -833,11 +1071,27 @@ function createBus(entry, source, sample) {
 }
 
 function nearestAnonymous(sample, candidates) {
-    const matches = candidates.filter(bus => !bus.id && bus.number === sample.number && bus.direction === sample.direction)
-        .map(bus => ({bus, distance: meters(bus.target, sample.target)}))
-        .sort((a, b) => a.distance - b.distance);
-    if (matches.length && matches[0].distance <= 650
-            && (matches.length === 1 || matches[1].distance - matches[0].distance >= 28)) return matches[0].bus;
+    let nearest, first = Infinity, second = Infinity;
+    for (const bus of candidates) {
+        if (bus.id || bus.number !== sample.number || bus.direction !== sample.direction) continue;
+        const distance = meters(bus.target, sample.target);
+        if (distance < first) {
+            second = first;
+            first = distance;
+            nearest = bus;
+        } else if (distance < second) second = distance;
+    }
+    if (first <= 650 && second - first >= 28) return nearest;
+}
+
+// Provider callbacks often arrive together. Reconcile all layers once before paint.
+let indicatorFrame = 0;
+function scheduleIndicators() {
+    if (!mapEnabled || document.hidden) return;
+    if (!indicatorFrame) indicatorFrame = requestAnimationFrame(() => {
+        indicatorFrame = 0;
+        refreshBusIndicators();
+    });
 }
 
 window.setVehicles = function (source, routes) {
@@ -853,6 +1107,7 @@ window.setVehicles = function (source, routes) {
         }
     }
     const now = performance.now();
+    const viewport = map.getBounds().pad(0.25);
     entry.markers = samples.map(sample => {
         let bus = sample.id ? identified.get(sample.id) : nearestAnonymous(sample, previous);
         if (bus && (bus.number !== sample.number || seen.has(bus)
@@ -860,17 +1115,18 @@ window.setVehicles = function (source, routes) {
         if (!bus) return createBus(entry, source, sample);
         seen.add(bus);
         bus.receivedAt = sample.receivedAt;
-        updateBus(bus, sample, now);
+        updateBus(bus, sample, now, viewport);
         return bus;
     });
     for (const bus of previous) {
         if (!seen.has(bus)) {
             movingBuses.delete(bus);
+            bus.movement = null;
             if (openBusPopup?.bus === bus) map.closePopup();
             entry.layer.removeLayer(bus.marker);
         }
     }
-    refreshBusIndicators();
+    scheduleIndicators();
 };
 
 let locationRequest;
@@ -1318,3 +1574,38 @@ window.restoreMapCamera = function (state) {
     close();
     draw();
 })();
+
+syncRendering();
+
+// Collect frame timings only while the developer sheet is open.
+let statsFrame = 0, statsStart = 0, statsCount = 0, statsFps = -1;
+function sampleFrames(now) {
+    if (!statsStart) statsStart = now;
+    else statsCount++;
+    if (now - statsStart >= 1000) {
+        statsFps = Math.round(1000 * statsCount / (now - statsStart));
+        statsStart = now;
+        statsCount = 0;
+    }
+    statsFrame = requestAnimationFrame(sampleFrames);
+}
+window.enableMapStats = enabled => {
+    cancelAnimationFrame(statsFrame);
+    statsStart = statsCount = 0;
+    statsFps = -1;
+    if (enabled) statsFrame = requestAnimationFrame(sampleFrames);
+};
+window.mapStats = () => {
+    if (!statsFrame) window.enableMapStats(true);
+    const bounds = map.getBounds();
+    let visible = 0, buses = 0, combined = 0;
+    for (const marker of mountedStops) if (bounds.contains(marker.getLatLng())) visible++;
+    for (const layer of vehicleLayers.values()) {
+        for (const bus of layer.markers) {
+            if (!bus.sameSide || !bounds.contains(bus.deferredPoint || bus.marker.getLatLng())) continue;
+            if (bus.merged) combined++;
+            else buses++;
+        }
+    }
+    return [statsFps, visible, buses, combined];
+};

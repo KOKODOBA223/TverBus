@@ -17,6 +17,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -41,9 +44,30 @@ final class Arrivals {
         Kind(String label) { this.label = label; }
     }
 
-    record Stop(long id, String name, String address, double lat, double lng) {}
+    record Stop(long id, String name, String address, double lat, double lng, String yandexId) {
+        // The former Yandex-only record for the turn to Zubtsov is now linked to Volga.
+        static long canonicalId(long id) { return id == 1003560328595L ? 28420L : id; }
+
+        Stop {
+            if (id != canonicalId(id)) {
+                id = canonicalId(id);
+                yandexId = "3560328595";
+                lat = 56.3755302;
+                lng = 34.6800033;
+            }
+        }
+
+        Stop(long id, String name, String address, double lat, double lng) {
+            this(id, name, address, lat, lng, null);
+        }
+
+        // Local IDs for platforms without a Volga station are outside the operator's namespace.
+        boolean hasVolga() { return id < 1_000_000_000_000L; }
+    }
     record Coordinate(double lat, double lng) {}
-    record Route(long id, String number, String destination, List<Time> times, List<Coordinate> stops) {}
+    record Route(long id, String number, String destination, List<Time> times, List<Coordinate> stops) {
+        Route { number = routeNumber(number); }
+    }
     record Time(Instant at, String direction, Kind kind) {}
     record Result(String status, List<Time> times) {}
     record YandexBranch(String id, String destination, List<Coordinate> stops, List<List<Coordinate>> paths) {}
@@ -80,6 +104,7 @@ final class Arrivals {
     }
 
     static List<Route> volgaRoutes(Stop stop) throws IOException, JSONException {
+        if (!stop.hasVolga()) return Collections.emptyList();
         return parseVolgaRoutes(new JSONArray(read(VOLGA + "/stations/" + stop.id() + "/routes")));
     }
 
@@ -149,6 +174,8 @@ final class Arrivals {
     }
 
     static String findYandexStop(Stop stop) throws IOException, JSONException {
+        // Empty means checked but ambiguous. Only legacy stops need text search.
+        if (stop.yandexId() != null) return stop.yandexId();
         String query = encode("остановка " + stop.name() + " Тверь");
         String url = String.format(Locale.ROOT, "%s?mode=search&text=%s&ll=%.6f%%2C%.6f&z=16",
                 YANDEX, query, stop.lng(), stop.lat());
@@ -190,7 +217,7 @@ final class Arrivals {
     }
 
     static YandexStop yandexStop(String id) throws IOException, JSONException {
-        return id.isEmpty() ? new YandexStop(id, null)
+        return !STOP_ID.matcher(id).matches() ? new YandexStop("", null)
                 : new YandexStop(id, yandexStopData(state(read(YANDEX + "stops/" + id + "/")), id));
     }
 
@@ -393,8 +420,18 @@ final class Arrivals {
         }
     }
 
+    static String routeNumber(String raw) {
+        String value = raw.trim();
+        if (value.equals("177.")) return "177";
+        if (value.equalsIgnoreCase("125p") || value.equalsIgnoreCase("125р")) return "125р";
+        if (value.equalsIgnoreCase("33k") || value.equalsIgnoreCase("33к")) return "33к";
+        if (value.equalsIgnoreCase("513t") || value.equalsIgnoreCase("513т")) return "513т";
+        if (value.equals("8173 (Тверь – Весьегонск)")) return "8173";
+        return value;
+    }
+
     static boolean sameName(String a, String b) {
-        return normalized(a).equals(normalized(b));
+        return normalized(routeNumber(a)).equals(normalized(routeNumber(b)));
     }
 
     private static String normalized(String value) {
@@ -406,8 +443,44 @@ final class Arrivals {
         return URLEncoder.encode(value, StandardCharsets.UTF_8.name());
     }
 
+    // Share simultaneous route and forecast reads, never retain a completed live response.
+    private static final ConcurrentHashMap<String, FutureTask<HttpPage>> pendingPages = new ConcurrentHashMap<>();
+
     private static String read(String url) throws IOException {
-        return readPage(url).body();
+        while (!Thread.currentThread().isInterrupted()) {
+            FutureTask<HttpPage> task = new FutureTask<>(() -> readPage(url));
+            FutureTask<HttpPage> running = pendingPages.putIfAbsent(url, task);
+            if (running == null) {
+                try {
+                    task.run();
+                } finally {
+                    pendingPages.remove(url, task);
+                }
+            } else {
+                task = running;
+            }
+            try {
+                return task.get().body();
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+            } catch (ExecutionException failed) {
+                Throwable cause = failed.getCause();
+                // Another screen may have cancelled the owner of this shared read.
+                if (running != null && cause instanceof ReadCancelled) {
+                    pendingPages.remove(url, task);
+                    continue;
+                }
+                if (cause instanceof IOException) throw (IOException) cause;
+                throw new IOException(cause);
+            }
+        }
+        throw new ReadCancelled();
+    }
+
+    private static final class ReadCancelled extends IOException {}
+
+    private static void checkReading() throws ReadCancelled {
+        if (Thread.currentThread().isInterrupted()) throw new ReadCancelled();
     }
 
     record HttpPage(String body, Instant at) {}
@@ -423,7 +496,75 @@ final class Arrivals {
         }
     }
 
+    // Separate outages of the vehicle feed from failures on a stop page.
+    static final class FeedHealth {
+        private int failures;
+        private long until, latency = -1;
+        private boolean probing;
+        synchronized boolean start(long now) {
+            if (now < until || probing) return false;
+            probing = until != 0;
+            return true;
+        }
+
+        synchronized void finish(long now, long elapsed, boolean failed, long retrySeconds, boolean cancelled) {
+            probing = false;
+            if (cancelled) return;
+            latency = elapsed;
+            if (!failed) {
+                failures = 0;
+                until = 0;
+            } else if (++failures >= 3 || retrySeconds > 0) {
+                long seconds = Math.max(retrySeconds, 30L << Math.min(3, Math.max(0, failures - 3)));
+                until = Math.max(until, now + Math.min(seconds, 3600) * 1000);
+            }
+        }
+
+        synchronized String status(long now) {
+            if (probing) return "проверка";
+            if (now < until) return "пауза " + ((until - now + 999) / 1000) + " с";
+            if (until != 0) return "ждём запроса";
+            if (latency < 0) return "—";
+            return (failures > 0 ? "ошибка · " : "") + latency + " мс";
+        }
+    }
+
+    private static final ConcurrentHashMap<String, FeedHealth> feeds = new ConcurrentHashMap<>();
+
+    private static long monotonicMs() { return System.nanoTime() / 1_000_000L; }
+
+    static String feedStatus(Source source, boolean vehicles) {
+        FeedHealth feed = feeds.get(source.name() + vehicles);
+        return feed == null ? "—" : feed.status(monotonicMs());
+    }
+
     static HttpPage readPage(String url) throws IOException {
+        checkReading();
+        Source source = url.startsWith(VOLGA) ? Source.VOLGA : url.startsWith("https://yandex.ru/")
+                ? Source.YANDEX : url.startsWith("https://ru.busti.me/") ? Source.BUSTIME : null;
+        if (source == null) return downloadPage(url);
+        boolean vehicles = url.startsWith(VOLGA + "/vehicles") || url.startsWith(YANDEX + "transport/");
+        FeedHealth feed = feeds.computeIfAbsent(source.name() + vehicles, key -> new FeedHealth());
+        long start = monotonicMs();
+        if (!feed.start(start)) throw new IOException("Feed cooling down");
+        boolean failed = true;
+        long retry = 0;
+        try {
+            HttpPage page = downloadPage(url);
+            failed = false;
+            return page;
+        } catch (HttpStatusException error) {
+            failed = error.status >= 500 || error.status == 408 || error.status == 429;
+            if (failed) retry = error.retryAfterSeconds;
+            throw error;
+        } finally {
+            long end = monotonicMs();
+            feed.finish(end, end - start, failed, retry, Thread.currentThread().isInterrupted());
+        }
+    }
+
+    private static HttpPage downloadPage(String url) throws IOException {
+        checkReading();
         HttpsURLConnection connection = (HttpsURLConnection) new URL(url).openConnection();
         connection.setConnectTimeout(8_000);
         connection.setReadTimeout(8_000);
@@ -431,6 +572,7 @@ final class Arrivals {
         connection.setRequestProperty("User-Agent", "TverBus-Android/0.5");
         try {
             int status = connection.getResponseCode();
+            checkReading();
             if (status != 200) {
                 long retryAt = connection.getHeaderFieldDate("Retry-After", 0);
                 long seconds = retryAt > 0 ? (retryAt - System.currentTimeMillis()) / 1000
@@ -447,6 +589,7 @@ final class Arrivals {
                 char[] buffer = new char[4096];
                 int count;
                 while ((count = reader.read(buffer)) != -1) {
+                    checkReading();
                     if (body.length() + count > 3_000_000) {
                         throw new IOException("Response is too large");
                     }

@@ -68,13 +68,13 @@ public final class ArrivalAlert extends Service {
         double lng = intent.getDoubleExtra("tver.lng", 0);
         if (name == null || route == null || id <= 0 || !Double.isFinite(lat) || !Double.isFinite(lng)
                 || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
-        return new Target(new Stop(id, name, address == null ? "" : address, lat, lng), route);
+        return new Target(new Stop(id, name, address == null ? "" : address, lat, lng, intent.getStringExtra("tver.yandexId")), Arrivals.routeNumber(route));
     }
 
     private static Intent putTarget(Intent intent, Target target) {
         Stop stop = target.stop();
         return intent.putExtra("tver.stopId", stop.id()).putExtra("tver.stopName", stop.name())
-                .putExtra("tver.address", stop.address()).putExtra("tver.lat", stop.lat())
+                .putExtra("tver.yandexId", stop.yandexId()).putExtra("tver.address", stop.address()).putExtra("tver.lat", stop.lat())
                 .putExtra("tver.lng", stop.lng()).putExtra("tver.route", target.route());
     }
 

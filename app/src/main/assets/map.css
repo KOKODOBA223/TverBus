@@ -411,6 +411,7 @@ html, body, #map { margin: 0; width: 100%; height: 100%; background: #e6f0e9; }
     box-shadow: 0 2px 5px #06171266, inset 0 1px 2px #ffffff38;
     transition: opacity .25s, filter 1s, transform .2s;
 }
+.bus-number, .favorite-route-labels span { max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
 .bus-number { position: relative; z-index: 1; text-shadow: 0 1px 2px #0005; }
 .bus-previous { position: absolute; inset: 0; border-radius: 7px; pointer-events: none; }
 .bus-heading { z-index: 2; }
@@ -437,3 +438,10 @@ html, body, #map { margin: 0; width: 100%; height: 100%; background: #e6f0e9; }
 .dark-map .places { --paper: #19241ff5; --ink: #78e5b0; --line: #32473c; }
 .dark-map .bus-info strong { color: #eff7f3; }
 .dark-map .bus-info span { color: #a4bdaf; }
+
+.platform-options { font: 600 15px/1.35 system-ui, sans-serif; }
+.platform-options button {
+    display: block; width: 100%; min-height: 44px; margin-top: 6px; padding: 8px;
+    background: #12644e; color: white; border: 0; border-radius: 10px;
+    font: 500 14px/1.3 system-ui, sans-serif; text-align: left;
+}
